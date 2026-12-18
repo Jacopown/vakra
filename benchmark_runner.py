@@ -63,6 +63,10 @@ from typing import Dict, List, Optional
 from dotenv import load_dotenv
 from tqdm import tqdm
 
+# Load .env before importing local modules that read env vars at import time
+# (e.g. CAPABILITY_*_DIR in benchmark.runner_helpers, RITS_* in agents.llm).
+load_dotenv()
+
 
 def _setup_phoenix(endpoint: str, project_name: str = "enterprise-benchmark") -> bool:
     """Configure Phoenix/Arize OTEL tracing for LangChain.
@@ -137,8 +141,6 @@ from benchmark.runner_helpers import (
 )
 from benchmark.validate_clients import list_tools_for_domains
 from environment.m3.python_tools.mcp.mcp_server import DataPeek
-
-load_dotenv()
 
 
 # Default MCP connection config file path
