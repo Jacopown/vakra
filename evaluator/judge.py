@@ -65,6 +65,26 @@ class ChatRits(ChatOpenAI):
         rits_config.update(params)
         super().__init__(**rits_config)
 
+
+class ChatOpenAICompatible(ChatOpenAI):
+    """OpenAI-compatible chat model (e.g. local llama-server or OpenAI API)."""
+
+    def __init__(self, config: dict):
+        model_name = config.get("model_name") or os.getenv("JUDGE_MODEL", "Qwen2.5-14B-Instruct")
+        base_url = config.get("end_point") or os.getenv("OPENAI_BASE_URL")
+        api_key = os.getenv("OPENAI_API_KEY") or "dummy"
+        params = config.get("params", {})
+
+        openai_config: Dict[str, Any] = {
+            "model": model_name,
+            "api_key": api_key,
+            "temperature": 0,
+        }
+        if base_url:
+            openai_config["base_url"] = base_url
+        openai_config.update(params)
+        super().__init__(**openai_config)
+
 class LLMJudge:
     """
     Interface you implement with your provider (OpenAI, vLLM, etc).
@@ -89,7 +109,9 @@ class LLMJudge:
             return ChatRits(config)
         if backend == "groq":
             return ChatGroq(config)
-        raise ValueError(f"Unsupported judge backend: {backend!r}. Expected 'groq' or 'rits'.")
+        if backend == "openai":
+            return ChatOpenAICompatible(config)
+        raise ValueError(f"Unsupported judge backend: {backend!r}. Expected 'groq', 'rits', or 'openai'.")
 
     def invoke(self, prompt:str) -> str:
         res = self.llm.invoke(prompt).content
@@ -299,6 +321,7 @@ class CorrectnessJudge(LLMJudge):
 
         return {"explanation": explanation.strip(), "score": score_int}
 
+    @staticmethod
     def _find_first_json_object(text: str) -> Optional[str]:
         """
         Returns the substring of the first top-level JSON object found in `text`,
