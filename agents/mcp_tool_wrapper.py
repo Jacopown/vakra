@@ -121,11 +121,15 @@ class MCPToolWrapper:
             StructuredTool with proper args_schema for LLM visibility
         """
         # 1. Convert schema (CRITICAL: This ensures LLM can see parameters)
+        # Support both mcp 1.x (inputSchema) and mcp 2.x (input_schema)
+        input_schema = getattr(mcp_tool, 'inputSchema', None)
+        if input_schema is None:
+            input_schema = getattr(mcp_tool, 'input_schema', None)
         args_schema = None
-        if hasattr(mcp_tool, 'inputSchema') and mcp_tool.inputSchema:
+        if input_schema:
             args_schema = self._convert_json_schema_to_pydantic(
                 mcp_tool.name,
-                mcp_tool.inputSchema
+                input_schema
             )
 
         # 2. Sanitize name if needed

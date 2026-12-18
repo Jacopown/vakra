@@ -55,11 +55,14 @@ def compute_tool_checksum(tools: List[Any]) -> str:
         key=lambda t: t.name if hasattr(t, "name") else t["name"],
     ):
         name = tool.name if hasattr(tool, "name") else tool["name"]
-        schema = (
-            tool.inputSchema
-            if hasattr(tool, "inputSchema")
-            else tool.get("inputSchema", {})
-        )
+        if isinstance(tool, dict):
+            schema = tool.get("inputSchema")
+            if schema is None:
+                schema = tool.get("input_schema", {})
+        else:
+            schema = getattr(tool, "inputSchema", None)
+            if schema is None:
+                schema = getattr(tool, "input_schema", {})
         # Pydantic v2 → plain dict
         if hasattr(schema, "model_dump"):
             schema = schema.model_dump()

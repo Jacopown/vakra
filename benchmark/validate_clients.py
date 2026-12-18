@@ -89,8 +89,9 @@ async def list_tools_for_domains(
                             "name": tool.name,
                             "description": tool.description or "",
                             "inputSchema": (
-                                tool.inputSchema
-                                if hasattr(tool, "inputSchema") else {}
+                                getattr(tool, "inputSchema", None)
+                                if hasattr(tool, "inputSchema")
+                                else getattr(tool, "input_schema", {})
                             ),
                         })
                 print("  Server stopped.")
