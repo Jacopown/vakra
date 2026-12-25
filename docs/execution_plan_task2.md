@@ -46,33 +46,33 @@ Prima di scrivere codice ci accordiamo su 3 interfacce fisse, così nessuno deve
 
 Ogni membro lavora su un proprio branch/modulo e testa il proprio pezzo in autonomia fin da subito.
 
-### Membro 1 — Query Parsing strutturato (`agents/custom/query_parser.py`)
+### Nello — Query Parsing strutturato (`agents/custom/query_parser.py`)
 - Definire lo schema JSON standard (operazione, output richiesto, parametri/tipi presenti).
 - Implementare il modulo self-contained che estrae il JSON dalla query.
 - Scrivere ed eseguire lo script di valutazione standalone confrontando i parametri/tipi estratti con il ground truth in `data/train` (verifica target ~95%).
 - Testare in seguito dove conviene inserire il modulo nella pipeline (a priori, post top-20, o supporto in chiamata tool).
 - Indipendenza: lavora direttamente sui JSON di `data/train/capability_2_dashboard_apis/output/*.json`.
 
-### Membro 2 — Rappresentazione API arricchita + Scorer Embedding e BM25 (`agents/custom/scorers.py`)
+### Riccardo — Rappresentazione API arricchita + Scorer Embedding e BM25 (`agents/custom/scorers.py`)
 - Costruire la rappresentazione testuale arricchita delle API (nome, descrizione, nomi/descrizioni/tipi dei parametri OpenAPI, flag `required`).
 - Implementare lo scorer dense arricchito e lo scorer BM25, entrambi normalizzati in `[0, 1]`.
 - Misurare e confrontare la `Recall@K` (`baseline` vs `embedding arricchiti` vs `BM25`) usando `scripts/eval_tool_recall.py`.
 - Indipendenza: lavora sul catalogo MCP + `scripts/eval_tool_recall.py`.
 
-### Membro 3 — Score composito, Penalità parametri mancanti e Adaptive Top-K (`agents/custom/hybrid_shortlister.py`)
+### Matilde — Score composito, Penalità parametri mancanti e Adaptive Top-K (`agents/custom/hybrid_shortlister.py`)
 - Implementare il combinatore pesato in `[0, 1]` che fonde i vari segnali.
 - Implementare la penalizzazione per le API che richiedono parametri obbligatori assenti nella query (consumando `parsed_query` se presente, con peso regolabile o `0` se spento).
 - Implementare il filtro dinamico Adaptive Top-K (con `min_k`, `max_k` e soglia/drop-off) e confrontare sul Dev-Set i vari `k` fissi (5, 10, 20, 30) contro la soglia dinamica.
-- Indipendenza: parte usando gli score di `all-MiniLM-L6-v2` già esistenti e `parsed_query` mock/ground-truth; appena Membro 1 e 2 sono pronti li collega.
+- Indipendenza: parte usando gli score di `all-MiniLM-L6-v2` già esistenti e `parsed_query` mock/ground-truth; appena Nello e Riccardo sono pronti li collega.
 
-### Membro 4 — Validazione input/output, Retry on-the-fly e Anti-loop (`agents/custom/tool_executor.py`)
+### Jacopo — Validazione input/output, Retry on-the-fly e Anti-loop (`agents/custom/tool_executor.py`)
 - Implementare la validazione pre-chiamata degli argomenti generati dall'LLM contro `tool.args_schema` (campi `required`, nessun campo inventato, coerenza tipi).
 - Implementare il controllo sull'output restituito dalla funzione (errori Python/MCP, eccezioni, risposte vuote `[]`/`{}` o tipi inattesi).
 - Costruire il loop di correzione on-the-fly in LangGraph: quando scatta un errore, passare all'LLM il messaggio d'errore insieme a una lista di regole di formattazione per riprovare subito.
 - Aggiungere anti-loop (blocco chiamate identiche `(tool, args)` già fallite) e tetto massimo di retry per contenere `extra_steps`.
 - Indipendenza: sviluppa e testa direttamente sopra lo shortlister baseline (`top_k=20`).
 
-### Membro 5 — Output diretto, Check multi-tool, Split e Ablation (`agents/custom/output_formatter.py` + wiring runner)
+### Alessio — Output diretto, Check multi-tool, Split e Ablation (`agents/custom/output_formatter.py` + wiring runner)
 - Controllare su tutti i 40 domini di `data/train` se e quante query multi-tool esistono nella Task 2.
 - Implementare il bypass della rielaborazione LLM per le chiamate valide, confrontando output JSON grezzo vs formattazione deterministica pulita (gestendo eventuali casi multi-tool o fallback su errore).
 - Fissare lo split Dev-Set / Hold-out Set (senza data leakage) e aggiungere i flag modulari (`--agent` / switch per modulo) in `benchmark_runner.py`.
@@ -90,7 +90,7 @@ Ogni membro lavora su un proprio branch/modulo e testa il proprio pezzo in auton
 
 ## 6. Ordine delle fasi
 
-1. Sviluppo parallelo: ognuno implementa e testa in autonomia il proprio modulo (Membro 1 verifica subito se il Query Parser arriva vicino al ~95%; Membro 5 verifica subito i multi-tool e fissa Dev/Hold-out).
+1. Sviluppo parallelo: ognuno implementa e testa in autonomia il proprio modulo (Nello verifica subito se il Query Parser arriva vicino al ~95%; Alessio verifica subito i multi-tool e fissa Dev/Hold-out).
 2. Integrazione: merge dei 5 moduli su `dev`, collegamento nella pipeline modulare e verifica end-to-end.
 3. Ablation e valutazione finale: matrice di ablation sul Dev-Set (Judge locale) + valutazione finale sull'Hold-out con Groq (più eventuale confronto con un modello più piccolo 2B/4B/7B se avanza tempo).
 4. Consegna: pulizia repository e README, report tecnico Overleaf (max 6 pagine) e slide per la discussione da 20 minuti.
