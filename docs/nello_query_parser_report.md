@@ -12,7 +12,7 @@
 - **Task benchmark**: VAKRA — Task 2 (`capability_2_dashboard_apis`: *Large-Scale Tool Selection*)
 - **Modulo target**: `agents/custom/query_parser.py`
 - **Branch di lavoro**: `feat/query-parser` (base: `dev` @ `476ac85`)
-- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE) — *prossimo aggiornamento previsto: fine `S3`*
+- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE), `S3` (DONE) — *prossimo aggiornamento previsto: fine `S4`*
 - **Ultimo aggiornamento**: `2026-12-26`
 
 ---
@@ -310,8 +310,62 @@ Per verificare che l'etichetta automatica `gt_operation` non introduca rumore si
 
 ## Step S3 — Baseline Deterministica (`RuleBasedQueryParser`)
 
-> *Da compilare al termine di Step S3 (prima del commit `[S3]`).*
-> Contenuti previsti: architettura regole/regex, tabella completa Run `R01` su `dev` (e `dev_ablation`), latenza media, principali categorie di errore che giustificano il passaggio all'LLM.
+**Stato**: `DONE` · **Checkpoint Git**: tag `qp-s3` (`feat/query-parser`) · **Data**: `2026-12-26`  
+**Artefatti aggiornati**: `agents/custom/query_parser.py` (`RuleBasedQueryParser` + helper deterministici riutilizzabili in `S4`), `agents/custom/__init__.py`, `output/r01_rule_based_dev.json`, `output/r01_rule_based_ablation.json`.
+
+### S3.1 — Architettura delle regole (domain-agnostic e riutilizzabile in `S4`)
+
+Per ottenere una baseline deterministica equa e priva di overfitting verso singoli domini, `RuleBasedQueryParser` (`backend="rule_based"`, `rules_v1`) combina tre blocchi leggeri (zero chiamate LLM, latenza `< 0,1 ms`):
+1. **Operazione (`detect_operation_rules`)**: cascata ordinata di pattern lessicali generali (`percentage/ratio/difference` → `other`; `average/mean` con disambiguazione `highest average` → `avg`/`max`; `how many/number of` con eccezione additiva esplicita → `count`/`sum`; `sum of/total <quantity>` → `sum`; superlativi e `top N`/`bottom N` → `max`/`min`, con `max+min` combinati → `other`; verbi di retrieval → `list`).
+2. **Estrazione parametri ordinata per span non sovrapposti**: URL → stringhe tra apici doppi/singoli → date numeriche → range stagione (`2000-2001`) → numeri interi/decimali (inclusi separatori migliaia) → ordinali numerici (`9th`, `185th`) → numeri a parole in contesti quantitativi (`top five`, `first episode`, `twice`) → codici brevi maiuscoli (`CA`, `USA`, `BOS`, `INFN`).
+3. **Inferenza tipi (`infer_scalar_type_and_value`) e `hint` contestuale**: conversione deterministica in `int`/`float`/`bool`/`str` (preservando codici con zero iniziale come `str`), progettata per essere riusata direttamente nel post-processing di `HybridQueryParser` (`S4`).
+
+*Nota di verifica qualitativa*: l'ispezione degli errori della prima esecuzione ha rilevato un bug banale nella regex dei numeri (`_NUMBER_RE`), il cui lookahead negativo escludeva i numeri seguiti dal punto fermo di fine frase (es. `area code 636.`, `zip code 38015.`). La correzione del lookahead (`(?!\.\d)`) ha portato la `Param Recall (explicit)` da `57,88%` a **`63,01%`** (`+5,13 pp`), garantendo una baseline deterministica corretta e leale nel confronto con l'LLM.
+
+### S3.2 — Risultati quantitativi Run `R01` (`dev` e `dev_ablation`)
+
+#### Tabella S3.1 — Benchmark `RuleBasedQueryParser` (`R01`, `rules_v1`)
+
+| Run ID | Split (`n`) | Schema% | Op Acc% (SQL GT) | Op Acc% (Gold) | Param Rec% (Expl / All) | Full-Q Expl Rec% | Param Prec% (GT / Grd) | Type% (Strict / Tol) | ArgCnt Exact% (MAE) | Latency avg / p95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`R01a`** | `dev` (1.546) | 100,0 | **83,96** | **85,94** (55/64) | **63,01** / 55,60 | 65,39 | 78,57 / **99,86** | 90,59 / **99,91** | 55,05 (0,565) | 0,058 / 0,102 |
+| **`R01b`** | `dev_ablation` (222) | 100,0 | **77,48** | **83,33** (10/12) | **67,87** / 58,08 | 68,02 | 81,25 / **100,0** | 91,12 / **100,0** | 57,66 (0,527) | 0,074 / 0,135 |
+
+Conteggi assoluti su `dev` (`R01a`): `op_correct = 1.298/1.546`; `gt_args_explicit_matched = 1.107/1.757`; `pred_params_total = 1.409` (`1.107` matchati su GT, `1.407` grounded nella query); `type_strict = 1.001/1.105`, `type_tolerant = 1.104/1.105` (1 solo errore di tipo tollerante su 1.105 parametri matchati!).
+
+### S3.3 — Analisi diagnostica: dove le regole bastano e dove falliscono
+
+#### Tabella S3.2 — Recall delle operazioni per classe (`R01a`, `dev`, `n=1.546`)
+
+| Classe GT (SQL v3) | `n` | Recall `R01a` | Principali errori di confusione |
+| :--- | ---: | ---: | :--- |
+| `count` | 403 | **97,0%** (`391`) | Quasi perfetta con keyword (`list`: 5, `other`: 4) |
+| `avg` | 87 | **96,6%** (`84`) | Quasi perfetta (`other`: 2, `count`: 1) |
+| `list` | 457 | **86,7%** (`396`) | Confusa con `count` (`23`), `other` (`15`), `max` (`9`) |
+| `other` | 148 | **81,1%** (`120`) | Confusa con `count` (`10`), `avg` (`9`) su rapporti/differenze implicite |
+| `max` | 352 | **75,0%** (`264`) | **`54` casi confusi con `count`** (domande *"How many..."* con superlativo) |
+| `min` | 63 | **57,1%** (`36`) | `10` confusi con `count`, `7` con `list`, `6` con `max` |
+| `sum` | 36 | **19,4%** (`7`) | **`18/36` confusi con `count`** (*"How many wheels/units/goals/followers?"*) |
+
+#### Tabella S3.3 — Recall sui parametri espliciti stratificata per forma del valore (`R01a`, `dev`, `n=1.757`)
+
+| Forma valore GT (espliciti) | Match / Totale | Recall `R01a` | Mancati | Causa strutturale |
+| :--- | ---: | ---: | ---: | :--- |
+| `str_year_int` (anni) | 296 / 312 | **94,9%** | 16 | Estratti quasi tutti via regex |
+| `str_float` (decimali) | 15 / 17 | **88,2%** | 2 | Estratti quasi tutti via regex |
+| `str_int` (interi) | 531 / 650 | **81,7%** | 119 | Mancati soprattutto numeri a parole o formati composti |
+| `str_short_code` (≤3 maiusc.) | 25 / 55 | **45,5%** | 30 | Codici a 1 lettera (`L`, `M`, `F`) o lowercase nella query |
+| `str_multi_word` | 127 / 315 | **40,3%** | **188** | **Entità multi-parola non tra virgolette** (`Druid Hills`, `Post Office`) |
+| `str_date` | 14 / 39 | **35,9%** | 25 | **Date testuali** (`August 29, 2013`, `February 2014`) |
+| `str_sql_wildcard` | 18 / 58 | **31,0%** | 40 | Parole chiave non virgolettate (`optical properties`, `rain`) |
+| `str_single_word` | 81 / 290 | **27,9%** | **209** | **Entità singole non tra virgolette** (`Alabama`, `Illinois`, `Camuy`, `Dating`) |
+| `str_bool_like` | 0 / 21 | **0,0%** | 21 | Flag espressi in forma discorsiva |
+
+#### Limiti chiave emersi (giustificazione empirica per Step `S4` — `LLMQueryParser` + `HybridQueryParser`)
+1. **Entità stringa non virgolettate (`437` mancati tra `single_word`, `multi_word` e `wildcard`)**: è la causa dominante del crollo di `Param Recall (explicit)` al `63,01%` — una regex non può riconoscere nomi propri/categorie non virgolettati senza comprensione semantica (`Alabama`, `Lisa Murkowski`, `Druid Hills`, `Post Office`, `February 2014`).
+2. **Disambiguazione semantica di `sum` (`19,4%`) e `max`/`min` nidificati**: distinguere *"How many wheels/units/goals?"* (`sum`) da *"How many cars/papers?"* (`count`) richiede comprensione del dominio della frase.
+3. **Falsi positivi vs GT (`Precision vs GT = 78,57%`, pur con `99,86%` grounded)**: acronimi di schema/concetti (`CBSA`, `URL`), limiti discorsivi (`any two`, `pick 10`) o anni parte del testo della domanda vengono estratti indiscriminatamente dalle regex.
+4. **Asset prezioso confermato per `S4`**: l'inferenza deterministica dei tipi (`99,91%` tolerant!) e il controllo di grounding (`99,86%`) funzionano già quasi alla perfezione → integrarli come **post-processing deterministico** sopra l'output dell'LLM in `HybridQueryParser` (`S4`) permetterà di combinare l'alta recall semantica dell'LLM con le garanzie di tipo e anti-allucinazione delle regole.
 
 ---
 

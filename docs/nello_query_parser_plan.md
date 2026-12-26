@@ -16,10 +16,10 @@ unit_tests: tests/unit/test_query_parser.py
 report_doc: docs/nello_query_parser_report.md   # report tecnico vivo paper-ready (aggiornare a fine OGNI step!)
 git_base_branch: dev
 git_work_branch: feat/query-parser        # attivo, allineato a dev (476ac85)
-current_step: S3
+current_step: S4
 current_step_status: PENDING              # PENDING | IN_PROGRESS | BLOCKED | DONE | ROLLED_BACK
-last_completed_step: S2
-last_good_checkpoint: qp-s2               # tag leggero sul commit checkpoint [S2] in feat/query-parser
+last_completed_step: S3
+last_good_checkpoint: qp-s3               # tag leggero sul commit checkpoint [S3] in feat/query-parser
 go_no_go_decision: PENDING                # PENDING | GO | PARTIAL_GO | NO_GO
 target_accuracy: "~95%"
 last_updated: 2026-12-26
@@ -33,13 +33,13 @@ environment_status:
   local_llm_ready: true                   # llama-server b13721 (CUDA 12.4) + Qwen2.5-7B-Instruct-Q4_K_M.gguf in C:\local-llm\ (smoke test OK: 4813/6141 MiB VRAM)
 
 best_standalone_metrics:
-  run_id: null
-  schema_validity_pct: null
-  operation_accuracy_pct: null
-  param_value_recall_pct: null
-  param_value_precision_pct: null
-  param_type_accuracy_pct: null
-  avg_latency_ms: null
+  run_id: R01a
+  schema_validity_pct: 100.0
+  operation_accuracy_pct: 83.96
+  param_value_recall_pct: 63.01           # explicit GT (55.60% all GT)
+  param_value_precision_pct: 78.57        # vs GT (99.86% grounded)
+  param_type_accuracy_pct: 99.91          # tolerant (90.59% strict)
+  avg_latency_ms: 0.058
 
 active_blockers: []
 ```
@@ -118,7 +118,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | **S0** | Setup branch, ambiente Python, JSON Task 2 e split Dev/Hold-out | `[x]` | — | `476ac85` | Completato: branch allineato, `.venv` 3.12.6, 40/40 JSON, `configs/splits.json`, `llama-server b13721` + `Qwen2.5-7B` smoke test OK (4,8/6 GB VRAM) |
 | **S1** | EDA sul Dev-Set (operazioni, parametri, tipi reali, edge case) | `[x]` | S0 | `qp-s1` | Completato su 32 domini `dev` (1.546 query, 1.991 arg GT); salvato `output/query_parser_eda.json` |
 | **S2** | Contratto Pydantic, scheletro `query_parser.py` e `eval_query_parser.py` | `[x]` | S1 | `qp-s2` | Contratto + valutatore + gold-set 64q (`95,31%` accordo SQL-GT) + dry-run OK |
-| **S3** | Baseline deterministica leggera (`RuleBasedQueryParser`) + benchmark | `[ ]` | S2 | `—` | — |
+| **S3** | Baseline deterministica leggera (`RuleBasedQueryParser`) + benchmark | `[x]` | S2 | `qp-s3` | `R01` dev: Schema `100%`, Op `83,96%` (Gold `85,94%`), Rec Expl `63,01%`, Prec `78,57/99,86%`, Type `90,59/99,91%`, `0,058 ms` |
 | **S4** | `LLMQueryParser` (Structured Output + Few-Shot) + ibrido post-processing + cache | `[ ]` | S3 | `—` | — |
 | **S5** | Error analysis iterativa + verifica target ~95% + Gate Go/No-Go | `[ ]` | S4 | `—` | — |
 | **S6** | Test di integrazione nei 3 punti pipeline (a priori / post top-20 / tool call) | `[ ]` | S5 | `—` | Condizionato a S5 |
@@ -197,14 +197,14 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 ---
 
 ### Step S3 — Baseline Deterministica Leggera (`RuleBasedQueryParser`)
-- **Stato**: `[ ] PENDING`
+- **Stato**: `[x] DONE`
 - **Obiettivo**: implementare un parser puramente deterministico (zero LLM, latenza < 1 ms) come baseline di riferimento e base per il post-processing di `S4`.
 - **Attività**:
-  - [ ] Implementare `RuleBasedQueryParser` in `agents/custom/query_parser.py`:
-    - riconoscimento `operation` tramite pattern/keyword (`how many` → `count`, `average/mean` → `avg`, `total/sum` → `sum`, `highest/most/maximum` → `max`, `lowest/least/minimum` → `min`, `list/which/what are` → `list`, ecc.);
-    - estrazione `params` tramite regex (valori tra apici singoli/doppi, numeri interi/decimali, anni/range, booleani espliciti) e inferenza deterministica del `type`.
-  - [ ] Valutare `RuleBasedQueryParser` sul Dev-Set con `scripts/eval_query_parser.py`.
-  - [ ] Registrare i numeri nella Sezione 5 (`EXPERIMENT_LOG`).
+  - [x] Implementare `RuleBasedQueryParser` in `agents/custom/query_parser.py` (registrato in `create_query_parser("rule_based")`, con helper riutilizzabili `detect_operation_rules`, `extract_target_output_rules`, `infer_scalar_type_and_value`):
+    - riconoscimento `operation` tramite pattern/keyword domain-agnostic;
+    - estrazione `params` per span non sovrapposti (URL, virgolette, date, stagioni, numeri/ordinali, numeri a parole contestuali, acronimi) e inferenza deterministica del `type` (corretto bug `_NUMBER_RE` su punto fermo di fine frase: `+5,13 pp` recall).
+  - [x] Valutare `RuleBasedQueryParser` su `dev` (`1.546` query) e `dev_ablation` (`222` query) con `scripts/eval_query_parser.py` (`output/r01_rule_based_dev.json`, `output/r01_rule_based_ablation.json`).
+  - [x] Registrare i numeri nella Sezione 5 (`EXPERIMENT_LOG`), gli insight nella Sezione 6 e la Sezione S3 completa in `docs/nello_query_parser_report.md`.
 - **Exit Criteria**:
   - Run completa su tutto il Dev-Set registrata in `EXPERIMENT_LOG` (Run `R01`).
   - Identificati i limiti principali delle sole regole (es. entità non tra virgolette, `hint` semantici, `target_output`).
@@ -311,6 +311,8 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `R00a` | 2026-12-26 | S2 | `EmptyQueryParser` | `empty_stub` | Dev (1546) | 100,0 | 9,57 | 0,0 / 0,0 | N/A | N/A | 0,004 | `qp-s2` | Dry-run floor (Op% = quota `other`; ArgCnt Exact 18,76%) |
 | `R00b` | 2026-12-26 | S2 | `NullQueryParser` | `null_off` | Dev (1546) | 0,0 | 0,00 | 0,0 / 0,0 | N/A | N/A | 0,001 | `qp-s2` | Dry-run modalità `off` (`Non-Null 0%`) |
+| `R01a` | 2026-12-26 | S3 | `RuleBasedQueryParser` | `rules_v1` | Dev (1546) | 100,0 | 83,96 | 63,01 / 55,60 | 78,57 / 99,86 | 90,59 / 99,91 | 0,058 | `qp-s3` | Gold Op `85,94%`; ArgCnt Exact `55,05%` (MAE `0,565`); crolla su stringhe non virgolettate (`27,9%` single, `40,3%` multi) e `sum` (`19,4%`) |
+| `R01b` | 2026-12-26 | S3 | `RuleBasedQueryParser` | `rules_v1` | Dev-Abl (222) | 100,0 | 77,48 | 67,87 / 58,08 | 81,25 / 100,0 | 91,12 / 100,0 | 0,074 | `qp-s3` | Gold Op `83,33%`; ArgCnt Exact `57,66%` (MAE `0,527`) |
 
 ---
 
@@ -339,3 +341,4 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
   Prossimo passo: **Step S2 (Contratto Pydantic, scheletro `query_parser.py` e valutatore `eval_query_parser.py`)**.
 - **2026-12-26 [DOC]**: Creato il report tecnico vivo paper-ready `docs/nello_query_parser_report.md` (con tabelle complete, esempi e giustificazioni metodologiche di `S0` e `S1`, e template per `S2`–`S7`). Aggiornato il protocollo operativo e tutti gli Exit Criteria (`S2`–`S7`) in questo piano affinché l'aggiornamento del report sia obbligatorio al termine di ogni step prima del commit checkpoint `[S<n>]`.
 - **2026-12-26 [S2 — DONE]**: Creati `agents/custom/__init__.py`, `agents/custom/query_parser.py` (contratto Pydantic v2 `extra="forbid"`, `json_schema_strict()`, `QueryParser` ABC con cache su disco e fallback difensivo a `None`, stub `NullQueryParser`/`EmptyQueryParser`), `scripts/eval_query_parser.py` (indice GT veloce `output/dev_gt_index.json` v3, matching 1-a-1 greedy a 5 livelli, doppie metriche recall/precision/type) e mini gold-set stratificato `scripts/gold_query_parser_dev.json` (`64` query = 2 per ciascuno dei 32 domini `dev`). Installato `mcp 2.4.1` in `.venv` per import transitivo da `agents/__init__.py` senza modificare file condivisi. Audit gold-set: **`95,31%` (`61/64`)** di accordo tra SQL-GT v3 e annotazione manuale (gli unici 3 disaccordi sono dualità intrinseche SQL/inglese). Dry-run `R00a`/`R00b` superati (`~0,02 s` per `1.546` query su indice cached); aggiornato `docs/nello_query_parser_report.md` (Sezione S2). Prossimo passo: **Step S3 (`RuleBasedQueryParser` + Run `R01`)**.
+- **2026-12-26 [S3 — DONE]**: Implementato `RuleBasedQueryParser` (`rules_v1`) con helper deterministici riutilizzabili (`detect_operation_rules`, `extract_target_output_rules`, `infer_scalar_type_and_value`) e valutato su `dev` (`R01a`, `n=1.546`) e `dev_ablation` (`R01b`, `n=222`). Corretto bug regex `_NUMBER_RE` su punto fermo di fine frase (`+5,13 pp` recall). Risultati `R01a`: `Schema 100%`, `Op Acc 83,96%` (`85,94%` su gold-set), `Param Recall 63,01%` explicit (`55,60%` all), `Param Precision 78,57%` GT (`99,86%` grounded), `Type Acc 90,59%` strict (`99,91%` tolerant!), latenza `0,058 ms`. Limiti chiave che motivano `S4`: crollo su stringhe non virgolettate (`27,9%` single-word, `40,3%` multi-word, `35,9%` date testuali) e disambiguazione `sum` (`19,4%`, confusa con `count` su *"How many..."*); al contrario `infer_scalar_type_and_value` (`99,91%` tolerant) è confermato ottimo per il post-processing di `HybridQueryParser`. Aggiornata Sezione S3 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S4 (`LLMQueryParser` + `HybridQueryParser` + cache su `Qwen2.5-7B-Instruct`)**.

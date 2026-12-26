@@ -8,6 +8,7 @@ from agents.custom.query_parser import (
     ParsedParam,
     ParsedQuery,
     QueryParser,
+    RuleBasedQueryParser,
     create_query_parser,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "ParsedParam",
     "ParsedQuery",
     "QueryParser",
+    "RuleBasedQueryParser",
     "create_query_parser",
 ]
