@@ -16,10 +16,10 @@ unit_tests: tests/unit/test_query_parser.py
 report_doc: docs/nello_query_parser_report.md   # report tecnico vivo paper-ready (aggiornare a fine OGNI step!)
 git_base_branch: dev
 git_work_branch: feat/query-parser        # attivo, allineato a dev (476ac85)
-current_step: S2
+current_step: S3
 current_step_status: PENDING              # PENDING | IN_PROGRESS | BLOCKED | DONE | ROLLED_BACK
-last_completed_step: S1
-last_good_checkpoint: qp-s1               # tag leggero sul commit checkpoint [S1] in feat/query-parser
+last_completed_step: S2
+last_good_checkpoint: qp-s2               # tag leggero sul commit checkpoint [S2] in feat/query-parser
 go_no_go_decision: PENDING                # PENDING | GO | PARTIAL_GO | NO_GO
 target_accuracy: "~95%"
 last_updated: 2026-12-26
@@ -117,7 +117,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **S0** | Setup branch, ambiente Python, JSON Task 2 e split Dev/Hold-out | `[x]` | — | `476ac85` | Completato: branch allineato, `.venv` 3.12.6, 40/40 JSON, `configs/splits.json`, `llama-server b13721` + `Qwen2.5-7B` smoke test OK (4,8/6 GB VRAM) |
 | **S1** | EDA sul Dev-Set (operazioni, parametri, tipi reali, edge case) | `[x]` | S0 | `qp-s1` | Completato su 32 domini `dev` (1.546 query, 1.991 arg GT); salvato `output/query_parser_eda.json` |
-| **S2** | Contratto Pydantic, scheletro `query_parser.py` e `eval_query_parser.py` | `[ ]` | S1 | `—` | — |
+| **S2** | Contratto Pydantic, scheletro `query_parser.py` e `eval_query_parser.py` | `[x]` | S1 | `qp-s2` | Contratto + valutatore + gold-set 64q (`95,31%` accordo SQL-GT) + dry-run OK |
 | **S3** | Baseline deterministica leggera (`RuleBasedQueryParser`) + benchmark | `[ ]` | S2 | `—` | — |
 | **S4** | `LLMQueryParser` (Structured Output + Few-Shot) + ibrido post-processing + cache | `[ ]` | S3 | `—` | — |
 | **S5** | Error analysis iterativa + verifica target ~95% + Gate Go/No-Go | `[ ]` | S4 | `—` | — |
@@ -171,21 +171,21 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 ---
 
 ### Step S2 — Contratto Pydantic, Scheletro `query_parser.py` e Valutatore Standalone
-- **Stato**: `[ ] PENDING`
+- **Stato**: `[x] DONE`
 - **Obiettivo**: fissare il contratto tipizzato del modulo e costruire il sistema di valutazione oggettivo **prima** di iterare sui parser.
 - **Attività**:
-  - [ ] Creare `agents/custom/__init__.py` e lo scheletro di `agents/custom/query_parser.py`:
-    - Modelli Pydantic `ParsedParam` e `ParsedQuery` (`operation`, `target_output`, `params`);
-    - Classe base/interfaccia `QueryParser` con metodo `.parse(query: str) -> dict | None` (plus supporto opzionale a cache JSON su disco `cache_path`);
-    - Gestione difensiva: qualsiasi eccezione/timeout/JSON malformato ritorna `None` e logga un warning senza bloccare la pipeline.
-  - [ ] Costruire `scripts/eval_query_parser.py` che confronta l'output del parser con `data/train/capability_2_dashboard_apis/output/*.json` (solo Dev-Set) calcolando:
-    1. `schema_validity_pct`: % di output conformi a `ParsedQuery`;
-    2. `operation_accuracy_pct`: confronto con operazione GT (derivata da regole sul nome API GT + validata su un mini gold-set manuale di ~50–100 query del Dev-Set per eliminare rumore dell'euristica);
-    3. `param_value_recall_pct`: % di valori GT presenti in `params[].value` (con matching normalizzato case-insensitive / numerico);
-    4. `param_value_precision_pct`: % di parametri estratti effettivamente presenti nel GT o ancorati alla query (misura le allucinazioni);
-    5. `param_type_accuracy_pct`: accuratezza del campo `type` sui parametri matchati (riportando sia *strict match* sia *numeric-string tolerant match*);
-    6. `avg_latency_ms` + dump JSON dei casi falliti per error analysis rapida.
-  - [ ] Eseguire un dry-run di `eval_query_parser.py` con un parser dummy (`None`/vuoto) per verificare che il valutatore funzioni end-to-end.
+  - [x] Creare `agents/custom/__init__.py` e lo scheletro di `agents/custom/query_parser.py`:
+    - Modelli Pydantic `ParsedParam` e `ParsedQuery` (`operation`, `target_output`, `params`, `extra="forbid"`, `json_schema_strict()`);
+    - Classe base/interfaccia `QueryParser` con metodo `.parse(query: str) -> dict | None` (plus `.parse_with_meta()` e cache JSON atomica su disco `cache_path`);
+    - Gestione difensiva verificata: qualsiasi eccezione/timeout/JSON malformato/`enabled=False` ritorna `None` e logga un warning senza bloccare la pipeline.
+  - [x] Costruire `scripts/eval_query_parser.py` (con indice compatto `output/dev_gt_index.json` v3 e mini gold-set stratificato `scripts/gold_query_parser_dev.json` da 64 query, accordo SQL-GT vs manuale **`95,31%`** = `61/64`) che calcola:
+    1. `non_null_pct` e `schema_validity_pct`;
+    2. `operation_accuracy_pct` (SQL-GT + gold-set 64 query);
+    3. `param_value_recall_explicit_pct` (`1.757` argomenti) e `param_value_recall_all_pct` (`1.991` argomenti) con matching 1-a-1 greedy normalizzato;
+    4. `param_value_precision_gt_pct` e `param_value_precision_grounded_pct` (anti-allucinazione);
+    5. `param_type_accuracy_strict_pct` e `param_type_accuracy_tolerant_pct` contro gli schemi FastAPI reali;
+    6. `arg_count_exact_match_pct`, `arg_count_mae`, `avg_latency_ms`/`p95_latency_ms` + dump JSON dei casi falliti.
+  - [x] Eseguire dry-run di `eval_query_parser.py` con `EmptyQueryParser` (`Schema 100%`, `Op 9,57%`, `ArgCnt Exact 18,76%`) e `NullQueryParser` (`Non-Null 0%`) su `dev` (`1.546`) e `dev_ablation` (`222`).
 - **Exit Criteria**:
   - Contratto `ParsedQuery` allineato alla sezione 3 di `docs/execution_plan_task2.md`.
   - `scripts/eval_query_parser.py` funzionante e riproducibile sul Dev-Set.
@@ -307,9 +307,10 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 
 ## 5. EXPERIMENT_LOG (Tabella Comparativa Run Standalone e Integrazione)
 
-| Run ID | Data | Step | Variante / Modello | Prompt / Cfg | Split | Schema% | Op% | Param Recall% | Param Prec% | Type% | Latency (ms) | Commit | Note |
+| Run ID | Data | Step | Variante / Modello | Prompt / Cfg | Split | Schema% | Op% | Param Recall% (Expl / All) | Param Prec% (GT / Grd) | Type% (Strict / Tol) | Latency (ms) | Commit | Note |
 | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| *(es. R01)* | — | S3 | `RuleBasedQueryParser` | `rules_v1` | Dev | — | — | — | — | — | — | — | Da eseguire |
+| `R00a` | 2026-12-26 | S2 | `EmptyQueryParser` | `empty_stub` | Dev (1546) | 100,0 | 9,57 | 0,0 / 0,0 | N/A | N/A | 0,004 | `qp-s2` | Dry-run floor (Op% = quota `other`; ArgCnt Exact 18,76%) |
+| `R00b` | 2026-12-26 | S2 | `NullQueryParser` | `null_off` | Dev (1546) | 0,0 | 0,00 | 0,0 / 0,0 | N/A | N/A | 0,001 | `qp-s2` | Dry-run modalità `off` (`Non-Null 0%`) |
 
 ---
 
@@ -337,3 +338,4 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
   8. **I booleani in Task 2**: compaiono in `28` valori stringa (`Yes`/`No`/`true`/`TRUE`/`F`, nota `F` = `Female`/`Forward`/`Finals`!) o come `0`/`1` `int`; il parser deve evitare di forzare `bool` dove il DB si aspetta `str` o `int` (o trattare `bool` come compatibile con flag `0`/`1` e `Yes`/`No`/`true`/`false` nel valutatore).
   Prossimo passo: **Step S2 (Contratto Pydantic, scheletro `query_parser.py` e valutatore `eval_query_parser.py`)**.
 - **2026-12-26 [DOC]**: Creato il report tecnico vivo paper-ready `docs/nello_query_parser_report.md` (con tabelle complete, esempi e giustificazioni metodologiche di `S0` e `S1`, e template per `S2`–`S7`). Aggiornato il protocollo operativo e tutti gli Exit Criteria (`S2`–`S7`) in questo piano affinché l'aggiornamento del report sia obbligatorio al termine di ogni step prima del commit checkpoint `[S<n>]`.
+- **2026-12-26 [S2 — DONE]**: Creati `agents/custom/__init__.py`, `agents/custom/query_parser.py` (contratto Pydantic v2 `extra="forbid"`, `json_schema_strict()`, `QueryParser` ABC con cache su disco e fallback difensivo a `None`, stub `NullQueryParser`/`EmptyQueryParser`), `scripts/eval_query_parser.py` (indice GT veloce `output/dev_gt_index.json` v3, matching 1-a-1 greedy a 5 livelli, doppie metriche recall/precision/type) e mini gold-set stratificato `scripts/gold_query_parser_dev.json` (`64` query = 2 per ciascuno dei 32 domini `dev`). Installato `mcp 2.4.1` in `.venv` per import transitivo da `agents/__init__.py` senza modificare file condivisi. Audit gold-set: **`95,31%` (`61/64`)** di accordo tra SQL-GT v3 e annotazione manuale (gli unici 3 disaccordi sono dualità intrinseche SQL/inglese). Dry-run `R00a`/`R00b` superati (`~0,02 s` per `1.546` query su indice cached); aggiornato `docs/nello_query_parser_report.md` (Sezione S2). Prossimo passo: **Step S3 (`RuleBasedQueryParser` + Run `R01`)**.

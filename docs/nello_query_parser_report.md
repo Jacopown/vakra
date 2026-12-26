@@ -12,7 +12,7 @@
 - **Task benchmark**: VAKRA — Task 2 (`capability_2_dashboard_apis`: *Large-Scale Tool Selection*)
 - **Modulo target**: `agents/custom/query_parser.py`
 - **Branch di lavoro**: `feat/query-parser` (base: `dev` @ `476ac85`)
-- **Step documentati**: `S0` (DONE), `S1` (DONE) — *prossimo aggiornamento previsto: fine `S2`*
+- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE) — *prossimo aggiornamento previsto: fine `S3`*
 - **Ultimo aggiornamento**: `2026-12-26`
 
 ---
@@ -232,8 +232,79 @@ Per stabilire un'aspettativa scientificamente realistica per il Gate Go/No-Go (~
 
 ## Step S2 — Contratto Pydantic, Scheletro `query_parser.py` e Valutatore Standalone
 
-> *Da compilare al termine di Step S2 (prima del commit `[S2]`).*
-> Contenuti previsti: schema finale `ParsedParam`/`ParsedQuery`, definizione formale di tutte le metriche di `scripts/eval_query_parser.py`, composizione e accordo del mini gold-set manuale (`50–100` query del Dev-Set), esito del dry-run.
+**Stato**: `DONE` · **Checkpoint Git**: tag `qp-s2` (`feat/query-parser`) · **Data**: `2026-12-26`  
+**Artefatti creati**: `agents/custom/__init__.py`, `agents/custom/query_parser.py`, `scripts/eval_query_parser.py`, `scripts/gold_query_parser_dev.json` (versionato, 64 query `dev`), `output/dev_gt_index.json` (cache locale gitignored).
+
+### S2.1 — Architettura del modulo `agents/custom/query_parser.py`
+
+Il modulo implementa in forma tipizzata e difensiva il contratto condiviso definito in `docs/execution_plan_task2.md` (Sezione 3):
+
+- **Modelli Pydantic v2 (`extra="forbid"`)**:
+  - `ParsedParam(hint: str, value: bool | int | float | str, type: Literal["int", "float", "str", "bool"])` con pulizia automatica degli spazi e rifiuto di `hint` o stringhe `value` vuote.
+  - `ParsedQuery(operation: Literal["avg", "count", "sum", "min", "max", "list", "other"], target_output: list[str], params: list[ParsedParam])` con deduplicazione case-insensitive di `target_output` ed export diretto dello schema JSON strict (`ParsedQuery.json_schema_strict()`) pronto per il constrained decoding GBNF di `llama-server` in `S4`.
+- **Classe base `QueryParser(ABC)`**:
+  - Firma pubblica immutabile `.parse(query: str) -> dict | None` + `.parse_with_meta(query)` per strumentazione di latenza, cache hit/miss ed errori senza sporcare il contratto condiviso.
+  - **Fallback difensivo verificato**: `enabled=False`, query vuote, eccezioni runtime/timeout o `ValidationError` Pydantic restituiscono sempre `None` registrando un `logger.warning`, senza mai bloccare i moduli a valle.
+  - **Caching deterministico su disco**: indicizzato da `sha256(cache_namespace + "\0" + query)` con scrittura atomica (`.tmp` → replace) e supporto context manager (`with create_query_parser(...) as qp:`), così Riccardo e Matilde potranno riusare gli output pre-calcolati sul Dev-Set a latenza ~0 ms.
+- **Stub & Factory**: `NullQueryParser` (`backend="none"` / modalità `off` per ablation), `EmptyQueryParser` (`backend="empty"`, output valido minimale per dry-run), e `create_query_parser(backend, **kwargs)` pronto a registrare `rule_based` (`S3`), `llm` e `hybrid` (`S4`).
+- **Nota dipendenze**: `agents/__init__.py` importa `MCPToolWrapper` (che richiede `mcp`); installato `mcp 2.4.1` in `.venv` così `agents.custom.query_parser` è importabile senza modificare file condivisi della repo.
+
+### S2.2 — Valutatore standalone (`scripts/eval_query_parser.py`) e definizione delle metriche
+
+Per velocizzare drasticamente tutte le iterazioni `S2`–`S5`, lo script costruisce una sola volta l'indice compatto `output/dev_gt_index.json` (v3, `1.546` query `dev`, streaming sui file da GB in `66 s`; `holdout` bloccato a codice), permettendo poi valutazioni complete su tutto il Dev-Set in **`~0,02 s` (`~80k query/s` sui parser deterministici)**.
+
+#### Raffinamento del classificatore SQL GT (`classify_gt_operation`, v3)
+Ispezionando gli edge case SQL emersi in `S1`, abbiamo raffinato la derivazione automatica di `gt_operation` rispetto a `S1` con 4 correzioni mirate:
+1. Riconoscimento di subquery estreme `WHERE col = (SELECT MAX/MIN(...))` e `IN (SELECT MAX/MIN(...))` come `max`/`min` (invece di `list`).
+2. Estensione di `ORDER BY ... DESC/ASC LIMIT N` e `LIMIT ?` (top-K / bottom-K, non solo `LIMIT 1`) a `max`/`min`.
+3. Riconoscimento di differenze tra aggregazioni (`SUM(...) - SUM(...)`, `COUNT(...) - COUNT(...)`, `AS DIFF`) come `other`.
+4. Rimozione del falso positivo sulla sottostringa `"percent"` nei nomi colonna (es. `get_coin_min_percent_change_1h` è `min`, non `other`).
+
+#### Tabella S2.1 — Distribuzione finale delle operazioni GT (v3) su `dev` e `dev_ablation`
+
+| Operazione GT (`ParsedQuery`) | `dev` (`n=1.546`) | % `dev` | `dev_ablation` (`n=222`) | % `dev_ablation` |
+| :--- | ---: | ---: | ---: | ---: |
+| `list` | 457 | 29,56% | 74 | 33,33% |
+| `count` | 403 | 26,07% | 62 | 27,93% |
+| `max` | 352 | 22,77% | 46 | 20,72% |
+| `other` *(percentuali, rapporti, differenze)* | 148 | 9,57% | 11 | 4,95% |
+| `avg` | 87 | 5,63% | 12 | 5,41% |
+| `min` | 63 | 4,07% | 7 | 3,15% |
+| `sum` | 36 | 2,33% | 10 | 4,50% |
+| **Totale** | **1.546** | **100,00%** | **222** | **100,00%** |
+
+#### Audit di affidabilità su mini gold-set manuale (`scripts/gold_query_parser_dev.json`)
+Per verificare che l'etichetta automatica `gt_operation` non introduca rumore sistematico, abbiamo campionato in modo stratificato **64 query del Dev-Set** (`2` per ciascuno dei `32` domini `dev`, seed fisso `42`, privilegiando operazioni distinte nello stesso dominio) e le abbiamo annotate manualmente rispetto al contratto semantico:
+- **Accordo `SQL-GT` vs annotazione manuale**: **`61 / 64 = 95,31%`** (`10 / 12 = 83,33%` sul sottoinsieme `dev_ablation`).
+- **Analisi dei soli `3` disaccordi (tutti intrinseci, non errori del classificatore)**:
+  1. `citeseer` (`4ee813c5e32d-c8fb393c5a27`): query doppia che chiede contemporaneamente il paper *più* citato e il *meno* citato (`gold=other`, `sql=min`).
+  2. `hockey` (`308738b8195d-78820413207f`): *"position of the 9th oldest hockey player"* → *oldest* equivale semanticamente a `max` età, ma in SQL è implementato come `ORDER BY birthDate ASC` (`min`).
+  3. `shakespeare` (`ac8f8d8803cd-47eabaa52d2f`): *"How many paragraphs..."* (`gold=count`), ma l'endpoint calcola il numero di paragrafi tramite `MAX(ParagraphNum)` (`sql=max`).
+
+> **Conclusione metodologica per il paper**: un accordo del **`95,31%`** sul campione stratificato completo dei 32 domini dimostra che il valutatore automatico SQL-based è affidabile per guidare lo sviluppo su tutte le `1.546` query del Dev-Set, e che i ~`4–5%` di disaccordo residuo rappresentano un limite intrinseco di dualità tra formulazione linguistica e implementazione SQL (es. *oldest* ↔ `MIN(birthDate)`).
+
+#### Definizione delle metriche e matching dei parametri
+- **Matching valori 1-a-1 (greedy per priorità decrescente)**: impedisce doppi conteggi su parametri con valori identici (es. `month=1, day=1`), con 5 livelli: `(5)` match esatto case-insensitive → `(4)` match dopo strip wildcard SQL `%` su GT → `(3)` equivalenza numerica (inclusi separatori migliaia `"2,000"`, numeri a parole `"zero".."ten"`/`"first".."tenth"` e date `YYYY/M/D` ↔ `YYYY-MM-DD`) → `(2)` normalizzazione punteggiatura/spazi (lunghezza ≥ 2) → `(1)` sinonimi booleani espliciti (`bool` ↔ `true`/`false`/`yes`/`no`/`1`/`0`).
+- **Metriche tracciate**:
+  1. `non_null_pct` e `schema_validity_pct`;
+  2. `operation_accuracy_pct` (su SQL-GT + `parser_gold_op_accuracy_pct` sulle 64 query gold);
+  3. `param_value_recall_explicit_pct` (sui `1.757` argomenti GT espliciti in `dev` / `249` in `dev_ablation`) e `param_value_recall_all_pct` (su tutti i `1.991` / `291` argomenti GT);
+  4. `full_query_explicit_recall_pct` (% di query in cui *tutti* i parametri espliciti GT sono estratti);
+  5. `param_value_precision_gt_pct` (matchati su GT / estratti) e `param_value_precision_grounded_pct` (ancorati nel testo della query / estratti — misura diretta anti-allucinazione);
+  6. `param_type_accuracy_strict_pct` (match esatto su schema FastAPI) e `param_type_accuracy_tolerant_pct` (ammette `int ↔ float` su letterali interi, `int ↔ str` su anni/codici numerici, e `bool` su flag `Yes/No/true/false/0/1`);
+  7. `arg_count_exact_match_pct`, `arg_count_mae`, `avg_latency_ms`, `p95_latency_ms` + dump JSON dei casi falliti per error analysis rapida.
+
+### S2.3 — Esito dei Dry-Run end-to-end (`R00`)
+
+#### Tabella S2.2 — Dry-run di verifica del valutatore (`EmptyQueryParser` e `NullQueryParser`)
+
+| Configurazione | Split (`n`) | Non-Null% | Schema% | Op Acc% (SQL GT) | Op Acc% (Gold) | Param Rec% (Expl / All) | Full-Q Expl Rec% | ArgCnt Exact% | ArgCnt MAE | Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `EmptyQueryParser` (`R00a`) | `dev` (1.546) | 100,0 | 100,0 | 9,57 | 12,50 (8/64) | 0,0 / 0,0 | 25,68 | 18,76 | 1,288 | 0,004 |
+| `NullQueryParser` (`R00b`) | `dev` (1.546) | 0,0 | 0,0 | 0,00 | 0,00 (0/64) | 0,0 / 0,0 | 0,00 | 0,00 | 1,288 | 0,001 |
+| `EmptyQueryParser` (`R00c`) | `dev_ablation` (222) | 100,0 | 100,0 | 4,95 | 0,00 (0/12) | 0,0 / 0,0 | 23,87 | 14,41 | 1,311 | 0,005 |
+
+*Verifica coerenza dei numeri di floor*: `EmptyQueryParser` (che ritorna sempre `operation="other"` e `params=[]`) ottiene esattamente `9,57%` di `Op Acc` (quota di `other` in `dev`), `18,76%` di `ArgCnt Exact` (quota di query con `0` argomenti GT = `290/1.546`), e `25,68%` di `Full-Q Expl Rec` (`18,76%` query a 0 argomenti + `6,92%` query i cui soli argomenti GT sono tutti `ungrounded_implicit`). Tutti i controlli di fallback difensivo (eccezione, schema invalido, `enabled=False`) e persistenza cache su disco sono risultati superati al 100%.
 
 ---
 
