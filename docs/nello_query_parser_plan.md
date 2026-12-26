@@ -13,6 +13,7 @@ role: Query Parsing strutturato (Task 2 - capability_2_dashboard_apis)
 target_module: agents/custom/query_parser.py
 eval_script: scripts/eval_query_parser.py
 unit_tests: tests/unit/test_query_parser.py
+report_doc: docs/nello_query_parser_report.md   # report tecnico vivo paper-ready (aggiornare a fine OGNI step!)
 git_base_branch: dev
 git_work_branch: feat/query-parser        # attivo, allineato a dev (476ac85)
 current_step: S2
@@ -50,10 +51,12 @@ active_blockers: []
 ### Regole di avanzamento
 1. **Inizio sessione**: leggere `0. CURRENT_STATE`, la sezione dello step indicato in `current_step` e le ultime righe di `6. DECISION_AND_ROLLBACK_LOG`.
 2. **Un solo step attivo alla volta**: impostare `current_step_status: IN_PROGRESS` e `[~]` nella dashboard quando si inizia uno step.
-3. **Gate di uscita obbligatorio**: uno step passa a `[x] DONE` solo quando **tutti i suoi Exit Criteria** sono verificati.
+3. **Gate di uscita obbligatorio**: uno step passa a `[x] DONE` solo quando **tutti i suoi Exit Criteria** sono verificati **e** la sezione corrispondente in `docs/nello_query_parser_report.md` è stata compilata con dati esatti, tabelle, scelte progettuali ed esempi utili per il paper.
 4. **Checkpoint Git a fine step**:
-   - Prima di passare allo step successivo, creare un commit pulito sul branch `feat/query-parser` con prefisso `[S<n>]` (es. `[S2] feat(query-parser): add Pydantic schema and standalone eval script`) e opzionalmente un tag leggero `qp-s<n>`.
-   - Aggiornare `last_completed_step`, `last_good_checkpoint`, `current_step`, `last_updated`, la dashboard (Sezione 3) e il log (Sezione 6).
+   - Prima di passare allo step successivo, aggiornare **entrambi** i documenti vivi:
+     1. `docs/nello_query_parser_report.md` (sezione completa dello step `S<n>` pronta per il paper Overleaf);
+     2. `docs/nello_query_parser_plan.md` (`last_completed_step`, `last_good_checkpoint`, `current_step`, `last_updated`, dashboard Sezione 3, `EXPERIMENT_LOG` Sezione 5 e log Sezione 6).
+   - Creare un commit pulito sul branch `feat/query-parser` con prefisso `[S<n>]` (es. `[S2] feat(query-parser): add Pydantic schema and standalone eval script`) e un tag leggero `qp-s<n>`.
 
 ### Protocollo di Rollback (Tornare indietro in caso di errore)
 In qualunque momento, se uno step introduce bug, peggiora le metriche o segue una strada sbagliata:
@@ -72,6 +75,7 @@ In qualunque momento, se uno step introduce bug, peggiora le metriche o segue un
 
 ### Riferimenti di progetto
 - Piano generale di gruppo: `docs/execution_plan_task2.md`
+- Report tecnico vivo (paper-ready, aggiornato a fine ogni step): `docs/nello_query_parser_report.md`
 - Split ufficiale Dev / Hold-out: `configs/splits.json` (`dev`: 32 domini / 1.546 query, `dev_ablation`: 6 domini / 222 query, `holdout`: 8 domini / 314 query)
 - Setup e numeri baseline: `docs/riepilogo_setup_e_baseline.md`
 - Q&A challenge SemEval: `docs/Q-A.md`
@@ -185,6 +189,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - Contratto `ParsedQuery` allineato alla sezione 3 di `docs/execution_plan_task2.md`.
   - `scripts/eval_query_parser.py` funzionante e riproducibile sul Dev-Set.
+  - Sezione `S2` aggiornata in `docs/nello_query_parser_report.md`.
   - Commit checkpoint `[S2]`.
 - **Artefatti attesi**: `agents/custom/__init__.py`, `agents/custom/query_parser.py`, `scripts/eval_query_parser.py`, eventuale gold-set manuale `data/eval_gold_query_parser_dev.json` (o in `scripts/`).
 - **Rollback**: se una metrica o il gold-set risultano imprecisi, tornare a `S1` / emendare `[S2]` prima di confrontare parser reali.
@@ -203,6 +208,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - Run completa su tutto il Dev-Set registrata in `EXPERIMENT_LOG` (Run `R01`).
   - Identificati i limiti principali delle sole regole (es. entità non tra virgolette, `hint` semantici, `target_output`).
+  - Sezione `S3` aggiornata in `docs/nello_query_parser_report.md`.
   - Commit checkpoint `[S3]`.
 - **Artefatti attesi**: aggiornamento di `agents/custom/query_parser.py`, report JSON della run `R01`.
 - **Rollback**: revert al commit `[S2]` o disattivazione del backend `rule_based`.
@@ -226,6 +232,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - `LLMQueryParser` e `HybridQueryParser` funzionanti con cache e fallback sicuro a `None`.
   - Metriche registrate in `EXPERIMENT_LOG` e confrontate con `R01`.
+  - Sezione `S4` aggiornata in `docs/nello_query_parser_report.md`.
   - Commit checkpoint `[S4]`.
 - **Artefatti attesi**: aggiornamento `agents/custom/query_parser.py`, cache Dev-Set (in `output/`), risultati `R02`/`R03`.
 - **Rollback**: ogni versione del prompt è salvata con ID esplicito (`v1`, `v2`, ...); in caso di regressione si ripristina `PROMPT_VERSION` precedente o il commit `[S3]`.
@@ -246,6 +253,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - Tabella comparativa completa (`Rule-based` vs `LLM v1..vN` vs `Hybrid`, `7B` vs `14B` se disponibile).
   - Decisione formale scritta in `0. CURRENT_STATE -> go_no_go_decision` e motivata in Sezione 6.
+  - Sezione `S5` aggiornata in `docs/nello_query_parser_report.md`.
   - Commit checkpoint `[S5]`.
 - **Artefatti attesi**: versione congelata di `agents/custom/query_parser.py`, report JSON finale standalone, analisi degli errori per Overleaf.
 - **Rollback**: se un'iterazione `v(k)` peggiora lo score rispetto a `v(k-1)`, rollback immediato al commit/prompt con lo score migliore in `EXPERIMENT_LOG`.
@@ -266,6 +274,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - Confronto misurato sui 3 punti di inserimento (o motivazione chiara se uno viene escluso).
   - Flag modulare verificato (`off | pre | post_top20 | tool_call`).
+  - Sezione `S6` aggiornata in `docs/nello_query_parser_report.md`.
   - Commit checkpoint `[S6]`.
 - **Artefatti attesi**: configurazione/adapter di integrazione, tabella confronto 3 punti di inserimento.
 - **Rollback**: spegnimento immediato tramite flag (`off` → `parsed_query=None`) o revert al commit `[S5]` senza impattare Riccardo/Matilde/Jacopo/Alessio.
@@ -288,6 +297,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **Exit Criteria**:
   - Tutti i test unitari passano.
   - Nessun file temporaneo o chiave segreta nel diff.
+  - Sezione `S7` completata e verificata in `docs/nello_query_parser_report.md`.
   - PR aperta e pronta per review/merge su `dev`.
   - Commit checkpoint `[S7]`.
 - **Artefatti attesi**: `tests/unit/test_query_parser.py`, PR su `dev`, sintesi risultati per report.
@@ -326,3 +336,4 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
   7. **Virgolette rare, cifre frequenti**: solo il `18,18%` delle query contiene virgolette, mentre il `51,23%` contiene cifre; `74` query hanno coppie range (`start/end`, `min/max`) e `40` hanno coppie numerate (`city1/city2`, `id1/id2`).
   8. **I booleani in Task 2**: compaiono in `28` valori stringa (`Yes`/`No`/`true`/`TRUE`/`F`, nota `F` = `Female`/`Forward`/`Finals`!) o come `0`/`1` `int`; il parser deve evitare di forzare `bool` dove il DB si aspetta `str` o `int` (o trattare `bool` come compatibile con flag `0`/`1` e `Yes`/`No`/`true`/`false` nel valutatore).
   Prossimo passo: **Step S2 (Contratto Pydantic, scheletro `query_parser.py` e valutatore `eval_query_parser.py`)**.
+- **2026-12-26 [DOC]**: Creato il report tecnico vivo paper-ready `docs/nello_query_parser_report.md` (con tabelle complete, esempi e giustificazioni metodologiche di `S0` e `S1`, e template per `S2`–`S7`). Aggiornato il protocollo operativo e tutti gli Exit Criteria (`S2`–`S7`) in questo piano affinché l'aggiornamento del report sia obbligatorio al termine di ogni step prima del commit checkpoint `[S<n>]`.
