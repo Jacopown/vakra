@@ -1,0 +1,71 @@
+{
+  "description": "Fixed stratified Dev / Hold-out split of the 40 public VAKRA Task 2 train domains (1,860 queries total). Never tune prompts, weights, or thresholds on 'holdout'.",
+  "rules": {
+    "split_unit": "whole domains (zero domain overlap between dev and holdout)",
+    "stratification": "balanced across Large (>140 APIs), Medium (80-140 APIs), and Small (<80 APIs)",
+    "anti_leakage": "domains inspected during initial baseline (hockey, shakespeare, music_tracker, computer_student, mondial_geo) are placed in dev",
+    "groq_safety": "huge-response domains (movie_platform, talkingdata, bike_share_1) stay in dev to avoid Groq TPM errors during final holdout evaluation"
+  },
+  "dev": [
+    "address",
+    "app_store",
+    "authors",
+    "bike_share_1",
+    "book_publishing_company",
+    "cars",
+    "citeseer",
+    "codebase_comments",
+    "coinmarketcap",
+    "computer_student",
+    "cookbook",
+    "food_inspection",
+    "genes",
+    "hockey",
+    "ice_hockey_draft",
+    "image_and_language",
+    "law_episode",
+    "menu",
+    "mondial_geo",
+    "movie_platform",
+    "music_tracker",
+    "olympics",
+    "professional_basketball",
+    "restaurant",
+    "sales_in_weather",
+    "shakespeare",
+    "student_loan",
+    "talkingdata",
+    "trains",
+    "university",
+    "world",
+    "world_development_indicators"
+  ],
+  "dev_ablation": [
+    "hockey",
+    "world_development_indicators",
+    "shakespeare",
+    "food_inspection",
+    "computer_student",
+    "music_tracker"
+  ],
+  "holdout": [
+    "soccer_2016",
+    "books",
+    "beer_factory",
+    "disney",
+    "airline",
+    "college_completion",
+    "european_football_1",
+    "mental_health_survey"
+  ],
+  "summary": {
+    "dev_domains": 32,
+    "dev_queries": 1546,
+    "dev_ablation_domains": 6,
+    "dev_ablation_queries": 222,
+    "holdout_domains": 8,
+    "holdout_queries": 314,
+    "total_domains": 40,
+    "total_queries": 1860
+  }
+}
