@@ -822,6 +822,24 @@ def parse_args() -> argparse.Namespace:
         help="Optional parser disk cache JSON path.",
     )
     p.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Optional LLM model override (for 'llm' / 'hybrid' backends).",
+    )
+    p.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help="Optional OpenAI-compatible base_url override (for 'llm' / 'hybrid' backends).",
+    )
+    p.add_argument(
+        "--prompt-version",
+        type=str,
+        default="v1",
+        help="Prompt version ID (for 'llm' / 'hybrid' backends; default: v1).",
+    )
+    p.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -863,6 +881,12 @@ def main() -> None:
     if args.cache_path is not None:
         parser_kwargs["cache_path"] = args.cache_path
         parser_kwargs["auto_flush_every"] = 25
+    if args.backend.strip().lower() in {"llm", "hybrid"}:
+        if args.model is not None:
+            parser_kwargs["model"] = args.model
+        if args.base_url is not None:
+            parser_kwargs["base_url"] = args.base_url
+        parser_kwargs["prompt_version"] = args.prompt_version
 
     with create_query_parser(args.backend, **parser_kwargs) as qp:
         metrics, failures = evaluate_parser(qp, records, gold_map=gold_map)

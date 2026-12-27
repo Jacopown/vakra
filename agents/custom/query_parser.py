@@ -22,12 +22,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
+from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
@@ -736,6 +738,573 @@ class RuleBasedQueryParser(QueryParser):
         return [p for _, p in extracted]
 
 
+# ---------------------------------------------------------------------------
+# S4: Versioned Prompts, LLMQueryParser & HybridQueryParser
+# ---------------------------------------------------------------------------
+
+DEFAULT_PROMPT_VERSION = "v1"
+
+_SYSTEM_PROMPT_V1 = """\
+You are a strict structured query parser for database API selection.
+Given a natural-language question, output a JSON object matching the exact schema:
+{
+  "operation": "avg | count | sum | min | max | list | other",
+  "target_output": ["..."],
+  "params": [{"hint": "...", "value": ..., "type": "int | float | str | bool"}]
+}
+
+Rules for "operation":
+- "count": counting records/entities (e.g. "How many users/papers/cars...?", "number of ...").
+- "sum": summing a numeric attribute/quantity (e.g. "total units/points/goals/wheels/minutes/sales", "How many units/goals/wheels...").
+- "avg": average or mean value.
+- "max": maximum value, highest/most/largest/oldest/longest/best item, or top-N ranking.
+- "min": minimum value, lowest/least/smallest/youngest/earliest/worst item, or bottom-N ranking.
+- "list": retrieving records, names, IDs, or attributes without aggregation or extremum.
+- "other": percentages, ratios, proportions, probabilities, arithmetic differences between two groups, or dual max+min questions.
+
+Rules for "target_output":
+- List 1 to 3 concise noun phrases naming what the question asks to return (e.g. ["employees"], ["phone number", "address"]).
+
+Rules for "params":
+- Extract ONLY explicit filter values, entity names, dates, numbers, codes, or explicit limits (e.g. "top 3" -> 3, "any five" -> 5) that actually appear in the question.
+- NEVER put the requested output entity or column name itself into "params" (e.g. in "How many coaches worked in 2007?", "coaches" belongs in "target_output", NOT in "params").
+- NEVER invent, guess, or infer implicit database codes, abbreviations, or boolean defaults not explicitly written in the question.
+- If the question has no explicit filter values, return "params": [].
+- For range expressions ("from 2015 to 2020", "between 10 and 20"), extract both endpoints as separate params (e.g. start_year/end_year or min_value/max_value).
+- For "value" and "type":
+  - Integer literals (years, counts, IDs, limits) -> JSON integer with type "int" (keep leading-zero codes as string "str").
+  - Decimal numbers (e.g. 4.5, -122.4) -> JSON float with type "float".
+  - Names, categories, dates, codes, URLs, phrases -> JSON string with type "str" (strip outer quotes and do NOT add SQL % wildcards).
+  - Use type "bool" ONLY when an explicit true/false boolean literal is present.
+"""
+
+# 8 synthetic, domain-agnostic few-shot examples (zero overlap with dev_ablation / gold-set / holdout)
+_FEW_SHOT_V1: List[Tuple[str, Dict[str, Any]]] = [
+    (
+        "How many employees joined the Engineering department in 2019?",
+        {
+            "operation": "count",
+            "target_output": ["employees"],
+            "params": [
+                {"hint": "department", "value": "Engineering", "type": "str"},
+                {"hint": "year", "value": 2019, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "How many total units of product 42 were sold in Boston?",
+        {
+            "operation": "sum",
+            "target_output": ["units"],
+            "params": [
+                {"hint": "product_id", "value": 42, "type": "int"},
+                {"hint": "city", "value": "Boston", "type": "str"},
+            ],
+        },
+    ),
+    (
+        "What is the average price of organic coffee rated above 4.5?",
+        {
+            "operation": "avg",
+            "target_output": ["price"],
+            "params": [
+                {"hint": "category", "value": "organic coffee", "type": "str"},
+                {"hint": "min_rating", "value": 4.5, "type": "float"},
+            ],
+        },
+    ),
+    (
+        "List the top three cities with the highest rainfall in 2021.",
+        {
+            "operation": "max",
+            "target_output": ["cities"],
+            "params": [
+                {"hint": "limit", "value": 3, "type": "int"},
+                {"hint": "year", "value": 2021, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "Which warehouse has the lowest operating cost?",
+        {
+            "operation": "min",
+            "target_output": ["warehouse"],
+            "params": [],
+        },
+    ),
+    (
+        'List the reviewers who commented on "Modern Optics" from 2015 to 2020.',
+        {
+            "operation": "list",
+            "target_output": ["reviewers"],
+            "params": [
+                {"hint": "title", "value": "Modern Optics", "type": "str"},
+                {"hint": "start_year", "value": 2015, "type": "int"},
+                {"hint": "end_year", "value": 2020, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "What percentage of flights from Seattle to Denver were delayed on 2022-05-14?",
+        {
+            "operation": "other",
+            "target_output": ["percentage of flights"],
+            "params": [
+                {"hint": "origin_city", "value": "Seattle", "type": "str"},
+                {"hint": "destination_city", "value": "Denver", "type": "str"},
+                {"hint": "date", "value": "2022-05-14", "type": "str"},
+            ],
+        },
+    ),
+    (
+        "Find the phone number and address of customers living in New Jersey with more than 2 orders.",
+        {
+            "operation": "list",
+            "target_output": ["phone number", "address"],
+            "params": [
+                {"hint": "state", "value": "New Jersey", "type": "str"},
+                {"hint": "min_orders", "value": 2, "type": "int"},
+            ],
+        },
+    ),
+]
+
+PROMPT_REGISTRY: Dict[str, Tuple[str, List[Tuple[str, Dict[str, Any]]]]] = {
+    "v1": (_SYSTEM_PROMPT_V1, _FEW_SHOT_V1),
+}
+
+
+def _extract_first_json_object(text: str) -> Optional[str]:
+    """Robustly extract the first balanced JSON object from raw LLM text."""
+    if not text:
+        return None
+    s = text.strip()
+    if s.startswith("{") and s.endswith("}"):
+        return s
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        return fenced.group(1)
+    start = s.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return s[start : i + 1]
+    return None
+
+
+class LLMQueryParser(QueryParser):
+    """LLM-based structured query parser supporting OpenAI-compatible endpoints.
+
+    Uses ``response_format={"type": "json_schema", ...}`` (native GBNF grammar
+    decoding in ``llama-server``) with automatic fallback to ``json_object`` /
+    JSON extraction + Pydantic validation.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        temperature: float = 0.0,
+        max_tokens: int = 320,
+        timeout_s: float = 30.0,
+        use_json_schema: bool = True,
+        client: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> None:
+        load_dotenv(override=False)
+        if prompt_version not in PROMPT_REGISTRY:
+            raise ValueError(
+                f"Unknown prompt_version={prompt_version!r}. Available: {sorted(PROMPT_REGISTRY)}"
+            )
+        self.model = model or os.getenv("QUERY_PARSER_MODEL", "Qwen2.5-7B-Instruct")
+        self.base_url = base_url or os.getenv("OPENAI_BASE_URL", "http://localhost:8080/v1")
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "local-no-key")
+        self.prompt_version = prompt_version
+        self.temperature = float(temperature)
+        self.max_tokens = int(max_tokens)
+        self.timeout_s = float(timeout_s)
+        self.use_json_schema = bool(use_json_schema)
+        self._client = client
+
+        kwargs.setdefault("cache_namespace", f"llm:{self.model}:{self.prompt_version}")
+        super().__init__(**kwargs)
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from openai import OpenAI
+
+            self._client = OpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=self.timeout_s,
+            )
+        return self._client
+
+    def _build_messages(self, query: str) -> List[Dict[str, str]]:
+        system_prompt, examples = PROMPT_REGISTRY[self.prompt_version]
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for ex_q, ex_out in examples:
+            messages.append({"role": "user", "content": ex_q})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": json.dumps(ex_out, ensure_ascii=False),
+                }
+            )
+        messages.append({"role": "user", "content": query})
+        return messages
+
+    def _call_llm_raw(self, messages: List[Dict[str, str]]) -> str:
+        client = self._get_client()
+        req_kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "messages": messages,
+        }
+        if self.use_json_schema:
+            req_kwargs["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "parsed_query",
+                    "strict": True,
+                    "schema": ParsedQuery.json_schema_strict(),
+                },
+            }
+            try:
+                resp = client.chat.completions.create(**req_kwargs)
+                return resp.choices[0].message.content or ""
+            except Exception as exc:
+                # Fallback only if server rejects response_format json_schema (HTTP 400/422)
+                err_str = str(exc).lower()
+                if "response_format" not in err_str and "json_schema" not in err_str:
+                    raise
+                logger.warning(
+                    "Server rejected json_schema response_format (%s); retrying with json_object.",
+                    exc,
+                )
+                req_kwargs["response_format"] = {"type": "json_object"}
+                resp = client.chat.completions.create(**req_kwargs)
+                return resp.choices[0].message.content or ""
+
+        resp = client.chat.completions.create(**req_kwargs)
+        return resp.choices[0].message.content or ""
+
+    def _parse_impl(self, query: str) -> Optional[ParsedQuery]:
+        messages = self._build_messages(query)
+        raw_text = self._call_llm_raw(messages)
+        json_str = _extract_first_json_object(raw_text)
+        if not json_str:
+            raise ValueError(f"No JSON object found in LLM output: {raw_text[:200]!r}")
+        data = json.loads(json_str)
+        return ParsedQuery.validate_contract(data)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic post-processing guardrails for HybridQueryParser (S4)
+# ---------------------------------------------------------------------------
+
+_MONTH_NAMES: Dict[str, str] = {
+    "january": "01", "jan": "01",
+    "february": "02", "feb": "02",
+    "march": "03", "mar": "03",
+    "april": "04", "apr": "04",
+    "may": "05",
+    "june": "06", "jun": "06",
+    "july": "07", "jul": "07",
+    "august": "08", "aug": "08",
+    "september": "09", "sep": "09", "sept": "09",
+    "october": "10", "oct": "10",
+    "november": "11", "nov": "11",
+    "december": "12", "dec": "12",
+}
+
+
+def is_value_grounded_in_query(value: ParamValue, query: str) -> bool:
+    """Strict-but-fair check that an LLM-extracted param value is anchored in ``query``."""
+    q_low = query.lower()
+
+    if isinstance(value, bool):
+        return bool(
+            re.search(r"\b(yes|no|not|true|false|without|never)\b", q_low)
+        )
+
+    s = str(value).strip().strip("\"'")
+    if not s:
+        return False
+    s_low = s.lower()
+
+    # 1. Direct case-insensitive substring
+    if s_low in q_low:
+        return True
+
+    # 2. Numeric equivalence (handles "2000" vs "2,000", 5 vs "five", 1 vs "first", 2007.0 vs 2007)
+    num_val: Optional[float] = None
+    if isinstance(value, (int, float)):
+        num_val = float(value)
+    else:
+        s_nc = s.replace(",", "")
+        if _INT_LITERAL_RE.match(s_nc) or _FLOAT_LITERAL_RE.match(s_nc):
+            num_val = float(s_nc)
+
+    if num_val is not None:
+        for qn in re.findall(r"(?<![A-Za-z])[-+]?\d[\d,]*(?:\.\d+)?", query):
+            try:
+                if abs(float(qn.replace(",", "")) - num_val) < 1e-6:
+                    return True
+            except ValueError:
+                pass
+        if num_val.is_integer():
+            target_i = int(num_val)
+            for word, w_num in _RULE_WORD_NUMBERS.items():
+                if w_num == target_i and re.search(rf"\b{word}\b", q_low):
+                    return True
+        return False
+
+    # 3. Date normalization (e.g. LLM outputs "2013-10-07" for "2013/10/7" or "2014-02" for "February 2014")
+    m_ymd = re.match(r"^(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?$", s)
+    if m_ymd:
+        y = m_ymd.group(1)
+        mo = int(m_ymd.group(2))
+        d = int(m_ymd.group(3)) if m_ymd.group(3) else None
+        if y in query:
+            if d is not None:
+                # Match YYYY/M/D, YYYY-M-D, M/D/YYYY, or "Month D, YYYY"
+                if re.search(rf"\b{y}[-/]0?{mo}[-/]0?{d}\b|\b0?{mo}[-/]0?{d}[-/]{y}\b", query):
+                    return True
+            for mname, mcode in _MONTH_NAMES.items():
+                if int(mcode) == mo and re.search(rf"\b{mname}\b", q_low):
+                    if d is None or re.search(rf"\b0?{d}(?:st|nd|rd|th)?\b", q_low):
+                        return True
+
+    # 4. Punctuation / whitespace normalization (e.g. "air_force" vs "air force")
+    norm_s = re.sub(r"[^a-z0-9]+", " ", s_low).strip()
+    norm_q = re.sub(r"[^a-z0-9]+", " ", q_low).strip()
+    if len(norm_s) >= 2 and norm_s in norm_q:
+        return True
+
+    # 5. Multi-word token grounding: all content tokens (>=3 chars) appear (allowing simple inflection)
+    s_tokens = [t for t in norm_s.split() if len(t) >= 3]
+    if s_tokens:
+        q_tokens = norm_q.split()
+        matched = sum(
+            1
+            for st in s_tokens
+            if any(qt == st or qt.startswith(st[:4]) or st.startswith(qt[:4]) for qt in q_tokens if len(qt) >= 3)
+        )
+        if matched == len(s_tokens):
+            return True
+
+    return False
+
+
+def postprocess_parsed_query(query: str, parsed: Dict[str, Any]) -> ParsedQuery:
+    """Apply S4 deterministic guardrails to a raw LLM ParsedQuery dict.
+
+    Guardrails:
+    1. Value cleanup & deterministic type normalization (reusing S3's 99.91%
+       tolerant ``infer_scalar_type_and_value`` while preserving dates/seasons).
+    2. Anti-hallucination grounding check: drop any param not grounded in ``query``
+       or duplicating an unquoted ``target_output`` noun phrase.
+    3. Deduplication of duplicate extracted values (preserving distinct occurrences
+       when the value appears multiple times in the query).
+    4. Conservative operation sanity normalization:
+       - explicit percentage/ratio/proportion -> ``"other"``;
+       - if LLM outputs ``"other"`` on a query with no percentage/ratio/difference
+         wording and unambiguous ``avg`` or ``count`` rule match, normalize.
+    """
+    operation: OperationType = parsed["operation"]
+    target_output: List[str] = list(parsed.get("target_output", []))
+    raw_params: List[Dict[str, Any]] = list(parsed.get("params", []))
+
+    q_low = " ".join(query.lower().split())
+    target_low_set = {t.strip().lower() for t in target_output if t.strip()}
+
+    # Collect quoted strings in query so we never drop an explicitly quoted param
+    quoted_low = {
+        m.group(1).strip().lower() for m in _DOUBLE_QUOTED_RE.finditer(query)
+    } | {
+        m.group(1).strip().lower() for m in _SINGLE_QUOTED_RE.finditer(query)
+    }
+
+    cleaned_params: List[ParsedParam] = []
+    seen_vals: Dict[str, int] = {}
+
+    for pp in raw_params:
+        hint = " ".join(str(pp.get("hint", "")).strip().split()) or "value"
+        raw_val = pp.get("value")
+        orig_type = pp.get("type", "str")
+
+        if raw_val is None:
+            continue
+
+        # Clean stray quotes / SQL wildcards on string values
+        if isinstance(raw_val, str):
+            val_str = raw_val.strip().strip("\"'")
+            # Strip wrapping SQL % wildcards if LLM emitted them
+            if val_str.startswith("%") or val_str.endswith("%"):
+                stripped = val_str.strip("%").strip()
+                if stripped:
+                    val_str = stripped
+            if not val_str:
+                continue
+            raw_val = val_str
+
+        # Preserve explicit dates and season ranges (e.g. "2000-2001") as str
+        if isinstance(raw_val, str) and (
+            _DATE_RE.fullmatch(raw_val)
+            or _SEASON_RANGE_RE.fullmatch(raw_val)
+            or re.fullmatch(r"\d{4}[-/]\d{1,2}", raw_val)
+        ):
+            norm_val: ParamValue = raw_val
+            norm_type: ParamType = "str"
+        elif orig_type == "bool" and isinstance(raw_val, bool):
+            norm_val, norm_type = raw_val, "bool"
+        else:
+            norm_val, norm_type = infer_scalar_type_and_value(raw_val)
+
+        # Grounding check (anti-hallucination)
+        if not is_value_grounded_in_query(norm_val, query):
+            continue
+
+        # Drop unquoted generic noun that exactly duplicates target_output
+        if (
+            norm_type == "str"
+            and isinstance(norm_val, str)
+            and norm_val.lower() in target_low_set
+            and norm_val.lower() not in quoted_low
+        ):
+            continue
+
+        # Deduplicate repeated identical values (allow duplicate only if appears >=2x in query)
+        val_key = f"{norm_type}:{str(norm_val).lower()}"
+        count_seen = seen_vals.get(val_key, 0)
+        if count_seen > 0:
+            occ = q_low.count(str(norm_val).lower())
+            if occ < count_seen + 1:
+                continue
+        seen_vals[val_key] = count_seen + 1
+
+        cleaned_params.append(ParsedParam(hint=hint, value=norm_val, type=norm_type))
+
+    # Operation sanity guardrails (strictly conservative — high precision only!)
+    has_pct_or_ratio = bool(
+        re.search(
+            r"\b(percentage|proportion|ratio|fraction)\b"
+            r"|\b(what|how\s+many)\s+percent\b"
+            r"|\bpercent\s+(more|less|of)\b"
+            r"|\bin\s+percentage\b",
+            q_low,
+        )
+    )
+    if has_pct_or_ratio and operation != "other":
+        # Avoid overriding "lowest percentage use of English" (min/max of a percentage column)
+        if not re.search(r"\b(highest|lowest|most|least|maximum|minimum|max|min)\s+percentage\b", q_low):
+            operation = "other"
+    elif operation == "other" and not has_pct_or_ratio and not re.search(
+        r"\b(difference|probability|possibility)\b", q_low
+    ):
+        rule_op = detect_operation_rules(query)
+        if rule_op in {"count", "avg"}:
+            operation = rule_op
+
+    return ParsedQuery(
+        operation=operation,
+        target_output=target_output,
+        params=cleaned_params,
+    )
+
+
+class HybridQueryParser(QueryParser):
+    """Hybrid parser: LLM semantic extraction + S4 deterministic guardrails.
+
+    Delegates raw LLM inference to an internal ``LLMQueryParser`` (sharing its
+    disk cache if ``cache_path`` is provided, so comparing ``LLMQueryParser`` vs
+    ``HybridQueryParser`` requires zero duplicate LLM calls!) and applies
+    ``postprocess_parsed_query`` deterministically on top.
+    """
+
+    def __init__(
+        self,
+        *,
+        llm_parser: Optional[LLMQueryParser] = None,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        temperature: float = 0.0,
+        max_tokens: int = 320,
+        timeout_s: float = 30.0,
+        use_json_schema: bool = True,
+        cache_path: Optional[Union[str, Path]] = None,
+        auto_flush_every: int = 1,
+        enabled: bool = True,
+        client: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> None:
+        if llm_parser is not None:
+            self._llm_parser = llm_parser
+        else:
+            self._llm_parser = LLMQueryParser(
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                prompt_version=prompt_version,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+                use_json_schema=use_json_schema,
+                cache_path=cache_path,
+                auto_flush_every=auto_flush_every,
+                enabled=enabled,
+                client=client,
+            )
+        # Hybrid post-processing is <0.1 ms, so caching happens at the LLM layer
+        # (sharing the exact LLM cache_path with zero duplication!).
+        kwargs.setdefault(
+            "cache_namespace",
+            f"hybrid:{self._llm_parser.model}:{self._llm_parser.prompt_version}",
+        )
+        super().__init__(enabled=enabled, cache_path=None, **kwargs)
+
+    @property
+    def cache_stats(self) -> Dict[str, int]:
+        return self._llm_parser.cache_stats
+
+    def save_cache(self) -> None:
+        self._llm_parser.save_cache()
+
+    def _parse_impl(self, query: str) -> Optional[ParsedQuery]:
+        llm_out, llm_meta = self._llm_parser.parse_with_meta(query)
+        if llm_out is None:
+            if llm_meta.get("error"):
+                raise RuntimeError(llm_meta["error"])
+            return None
+        return postprocess_parsed_query(query, llm_out)
+
+
 def create_query_parser(backend: str = "none", **kwargs: Any) -> QueryParser:
     """Factory for instantiating a QueryParser backend by name.
 
@@ -743,6 +1312,8 @@ def create_query_parser(backend: str = "none", **kwargs: Any) -> QueryParser:
     - ``"none"`` / ``"off"`` / ``"null"`` -> ``NullQueryParser``
     - ``"empty"`` -> ``EmptyQueryParser``
     - ``"rule_based"`` / ``"rules"`` -> ``RuleBasedQueryParser``
+    - ``"llm"`` -> ``LLMQueryParser``
+    - ``"hybrid"`` -> ``HybridQueryParser``
     """
     name = (backend or "none").strip().lower()
     if name in {"none", "off", "null"}:
@@ -751,7 +1322,11 @@ def create_query_parser(backend: str = "none", **kwargs: Any) -> QueryParser:
         return EmptyQueryParser(**kwargs)
     if name in {"rule_based", "rules"}:
         return RuleBasedQueryParser(**kwargs)
+    if name == "llm":
+        return LLMQueryParser(**kwargs)
+    if name == "hybrid":
+        return HybridQueryParser(**kwargs)
     raise ValueError(
         f"Unknown query parser backend: {backend!r}. "
-        "Available backends: 'none', 'empty', 'rule_based'."
+        "Available backends: 'none', 'empty', 'rule_based', 'llm', 'hybrid'."
     )

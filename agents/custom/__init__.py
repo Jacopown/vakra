@@ -2,6 +2,8 @@
 
 from agents.custom.query_parser import (
     EmptyQueryParser,
+    HybridQueryParser,
+    LLMQueryParser,
     NullQueryParser,
     OperationType,
     ParamType,
@@ -14,6 +16,8 @@ from agents.custom.query_parser import (
 
 __all__ = [
     "EmptyQueryParser",
+    "HybridQueryParser",
+    "LLMQueryParser",
     "NullQueryParser",
     "OperationType",
     "ParamType",

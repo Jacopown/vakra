@@ -12,8 +12,8 @@
 - **Task benchmark**: VAKRA — Task 2 (`capability_2_dashboard_apis`: *Large-Scale Tool Selection*)
 - **Modulo target**: `agents/custom/query_parser.py`
 - **Branch di lavoro**: `feat/query-parser` (base: `dev` @ `476ac85`)
-- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE), `S3` (DONE) — *prossimo aggiornamento previsto: fine `S4`*
-- **Ultimo aggiornamento**: `2026-12-26`
+- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE), `S3` (DONE), `S4` (DONE) — *prossimo aggiornamento previsto: fine `S5`*
+- **Ultimo aggiornamento**: `2026-12-27`
 
 ---
 
@@ -371,8 +371,75 @@ Conteggi assoluti su `dev` (`R01a`): `op_correct = 1.298/1.546`; `gt_args_explic
 
 ## Step S4 — `LLMQueryParser` (Structured Output + Few-Shot) e `HybridQueryParser`
 
-> *Da compilare al termine di Step S4 (prima del commit `[S4]`).*
-> Contenuti previsti: design del prompt `v1` e selezione degli esempi few-shot dal Dev-Set, constrained decoding `json_schema` su `llama-server`, regole di post-processing deterministico (grounding check, normalizzazione tipi, sanity fallback), meccanismo di caching su disco, confronto quantitativo `R01` vs `R02` (`LLM pure`) vs `R03` (`Hybrid`).
+**Stato**: `DONE` · **Checkpoint Git**: tag `qp-s4` (`feat/query-parser`) · **Data**: `2026-12-27`  
+**Artefatti aggiornati**: `agents/custom/query_parser.py` (`PROMPT_REGISTRY["v1"]`, `LLMQueryParser`, `postprocess_parsed_query`, `HybridQueryParser`), `agents/custom/__init__.py`, `scripts/eval_query_parser.py` (flag CLI `--model`, `--base-url`, `--prompt-version`), `output/cache_qp_qwen7b_v1.json`, `output/r02_llm_v1_dev_ablation.json`, `output/r03_hybrid_v1_dev_ablation.json`.
+
+### S4.1 — Design di `LLMQueryParser` (`v1`) e `HybridQueryParser`
+
+1. **Prompt versionato `v1` (`PROMPT_REGISTRY["v1"]`)**:
+   - Istruzioni di sistema rigorose sulle 7 classi di `operation` (`count` vs `sum` vs `avg` vs `max` vs `min` vs `list` vs `other` per percentuali/rapporti/differenze) e regole anti-allucinazione sui `params` (estrarre solo valori espliciti nella query, mai inserire il sostantivo `target_output` dentro `params`, mai inventare codici DB impliciti, `params=[]` su query senza filtri).
+   - **8 esempi few-shot sintetici e domain-agnostic**: costruiti su domini generici esterni al benchmark (zero sovrapposizione con `dev_ablation`, `gold_query_parser_dev.json` o `holdout`) per coprire tutte le categorie strutturali emerse in `S1` (`count`, disambiguazione `sum` su *"How many total units"*, `avg` + float, `max` top-K con numero a parole, `min` a `0` parametri, `list` con range `from..to` + stringa virgolettata, `other` percentuale con data, `list` multi-output + entità multi-parola non virgolettata).
+2. **Constrained decoding + fallback robusto**:
+   - Invocazione OpenAI-compatibile su `llama-server` (`Qwen2.5-7B-Instruct`, `temperature=0.0`, `max_tokens=320`) con `response_format={"type": "json_schema", "json_schema": {"strict": True, ...}}` (grammatica GBNF nativa → **`100,0%` di schema validity**).
+   - Fallback automatico a `json_object` + `_extract_first_json_object` + validazione Pydantic v2 nel caso il server non supporti `json_schema` strict; qualsiasi errore ritorna `None` in sicurezza.
+3. **Caching deterministico condiviso (`output/cache_qp_qwen7b_v1.json`)**:
+   - Chiave `sha256("llm:<model>:<prompt_version>\0<query>")` con salvataggio atomico ogni 25 query.
+   - `HybridQueryParser` delega l'inferenza raw a `LLMQueryParser` condividendo la stessa cache su disco: questo permette di confrontare **a parità esatta di risposte LLM** `LLMQueryParser` (`R02`) vs `HybridQueryParser` (`R03`) in `0,03 s` senza duplicare chiamate GPU, e consentirà a Riccardo/Matilde di fare sweep rapidi a costo zero.
+4. **Post-processing deterministico (`HybridQueryParser` — 4 guardrail)**:
+   - **Normalizzazione scalare e tipi**: riusa `infer_scalar_type_and_value` di `S3` (`99,91%` tolerant) preservando date (`YYYY-MM-DD`, `YYYY-MM`) e stagioni (`2000-2001`) come `str`, e rimuovendo eventuali apici o wildcard `%` superflui.
+   - **Grounding check anti-allucinazione (`is_value_grounded_in_query`)**: elimina qualsiasi parametro non ancorato alla frase (supportando substring CI, equivalenza numerica e numeri a parole, normalizzazione date/mesi testuali e punteggiatura).
+   - **Filtro leak `target_output` + deduplica**: rimuove parametri stringa non virgolettati identici a un elemento di `target_output` ed elimina valori duplicati non ripetuti nella domanda.
+   - **Sanity fallback conservativo su `operation`**: forza `other` su percentuali/rapporti espliciti (senza toccare superlativi come *"lowest percentage"*), e corregge `other` spurio solo se `detect_operation_rules` riconosce con alta confidenza `count` o `avg`.
+
+### S4.2 — Confronto quantitativo su `dev_ablation` (`n=222`, 6 domini stratificati)
+
+*Nota metodologica (workflow KISS)*: per iterare rapidamente a parità di split (`~5 min/run` su RTX 4050 vs `~30 min` su tutti i 32 domini `dev`), la valutazione `v1` (`R02` / `R03`) e le iterazioni di error analysis (`S5`) vengono condotte su **`dev_ablation` (`222` query, 2 Large / 2 Medium / 2 Small)**; la valutazione estesa su tutte le `1.546` query di `dev` (con relativa cache definitiva da condividere con il team) verrà eseguita una sola volta sulla versione vincente congelata al termine di `S5`.
+
+#### Tabella S4.1 — Ablation `RuleBased` (`R01b`) vs `LLM pure` (`R02`) vs `Hybrid` (`R03`) su `dev_ablation` (`n=222`)
+
+| Metrica | `R01b` (`RuleBased`) | `R02` (`LLM v1` pure) | `R03` (`Hybrid v1`) | Δ `R03` vs `R01b` | Δ `R03` vs `R02` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Schema Validity%** | 100,0% | **100,0%** | **100,0%** | 0,0 | 0,0 |
+| **Op Accuracy% (SQL GT)** | 77,48% | 77,93% | **78,38%** | +0,90 pp | **+0,45 pp** |
+| **Op Accuracy% (Gold, `n=12`)** | **83,33%** | 66,67% | 66,67% | -16,66 pp | 0,0 |
+| **Param Recall% (Explicit GT)** | 67,87% | **79,52%** | 79,12% | **+11,25 pp** | -0,40 pp |
+| **Param Recall% (All GT)** | 58,08% | **68,73%** | 68,04% | **+9,96 pp** | -0,69 pp |
+| **Full-Query Expl Recall%** | 68,02% | **79,28%** | 78,83% | **+10,81 pp** | -0,45 pp |
+| **Param Prec% (vs GT)** | **81,25%** | 59,70% | 61,88% | -19,37 pp | **+2,18 pp** |
+| **Param Prec% (Grounded)** | **100,0%** | 95,82% | **99,38%** | -0,62 pp | **+3,56 pp** |
+| **Param Type% (Strict)** | 91,12% | 90,00% | **91,41%** | +0,29 pp | **+1,41 pp** |
+| **Param Type% (Tolerant)** | **100,0%** | **100,0%** | **100,0%** | 0,0 | 0,0 |
+| **Arg Count Exact% (MAE)** | 57,66% (`0,527`) | 58,11% (`0,514`) | **60,81%** (**`0,473`**) | **+3,15 pp** (`-0,054`) | **+2,70 pp** (`-0,041`) |
+| **Avg Latency (ms)** | 0,074 | 1.362,2 *(cold GPU)* | **0,085** *(cached)* | — | — |
+
+Conteggi assoluti su `dev_ablation` (`n=222`):
+- `R02` (`LLM v1`): `op_correct = 173/222`; `gt_explicit_matched = 198/249`; `pred_params = 335` (`200` matchati su GT, `321` grounded → `14` allucinazioni); `type_strict = 180/200`, `type_tolerant = 200/200`.
+- `R03` (`Hybrid v1`): `op_correct = 174/222`; `gt_explicit_matched = 197/249` (perde 1 solo match a fronte di `15` falsi positivi rimossi!); `pred_params = 320` (`198` matchati su GT, `318` grounded → solo `2` non grounded); `type_strict = 181/198`, `type_tolerant = 198/198`.
+
+#### Tabella S4.2 — Prestazioni per dominio di `R03` (`Hybrid v1`, `dev_ablation`)
+
+| Dominio (`dev_ablation`) | Taglia | Query | Op Accuracy% | Param Recall% (Explicit) | Nota diagnostica |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `shakespeare` | Medium | 35 | 80,0% | **91,2%** | Quasi al target già su `v1` |
+| `hockey` | Large | 90 | 70,0% | **85,7%** | `Op` penalizzata da colonne pre-aggregate (`SELECT W` = `list`) |
+| `food_inspection` | Medium | 23 | **87,0%** | 79,2% | Disallineamenti codici (`California` vs `CA`, split `address/city`) |
+| `computer_student` | Small | 28 | **89,3%** | 70,6% | Codici DB (`Year_8` vs `8`) + rumore nel GT (es. `16` vs `11`) |
+| `music_tracker` | Small | 19 | **89,5%** | 68,6% | Entità/tag brevi e formati composti |
+| `world_development_indicators` | Large | 27 | 77,8% | 65,8% | Nomi lunghi di indicatori / descrizioni |
+
+### S4.3 — Evidenze diagnostiche chiave per il paper e per Step `S5`
+
+1. **Impatto netto dei guardrail deterministici (`R03` vs `R02`)**: il post-processing deterministico migliora simultaneamente **5 metriche** — `Grounded Precision` (`+3,56 pp`, da `95,82%` a `99,38%`), `Precision vs GT` (`+2,18 pp`), `Type Strict` (`+1,41 pp`, `100%` tolerant), `Arg Count Exact` (`+2,70 pp`, `MAE -0,041`) e `Op Accuracy` (`+0,45 pp`) — al costo di 1 solo parametro esplicito (`-0,40 pp`).
+2. **Doppia penalità strutturale da codici DB abbreviati e rumore GT (dato cruciale per la discussione)**: l'ispezione manuale degli errori di `R03` mostra che una quota rilevante di "errori" su Recall e Precision sono in realtà **estrazioni semanticamente corrette** che non coincidono letteralmente con la codifica interna del database:
+   - `"eighth year"` → `Hybrid` estrae `8`, ma il GT richiede `"Year_8"` (`computer_student`);
+   - `"California"` → `Hybrid` estrae `"California"`, ma il GT richiede `"CA"` (`food_inspection`);
+   - `"forward"` / `"goalie"` → `Hybrid` estrae `"forward"` / `"goalie"`, ma il GT richiede `"F"` / `"G"` (`hockey`);
+   - `"1825 POST St #223, San Francisco"` → `Hybrid` estrae 1 indirizzo completo, il GT spezza in `address` + `city`;
+   - **Rumore intrinseco nel GT di VAKRA (`computer_student`)**: in almeno 3 query ispezionate il GT contiene un valore diverso da quello nella domanda (es. *"course no.16 or course no.18"* con GT `course_id1="11"`, o *"student with ID 376"* con GT `advisor_id="141"` già risolto via join).
+3. **Tre difetti reali del prompt `v1` da risolvere in Step `S5` (`v2`)**:
+   - **Sovra-uso di `operation="other"`** su query `list` / yes-no (`11` errori in `dev_ablation`, es. *"Is the teacher who teaches course no.9 a faculty member?"* → `other` invece di `list`).
+   - **Estrazione di nomi generici di entità/ruolo** (`"advisor"`, `"professor"`) nei `params`, che abbassa `Precision vs GT` (`61,88%`).
+   - **Classe `sum` (`0/10` in `dev_ablation`)**: `v1` predice `count` su `7/10` query di somma (es. *"How many goals/wins/minutes..."*). In `S5` affineremo prompt e analisi quantitativa di tutte le categorie di errore prima del Gate Go/No-Go.
 
 ---
 
