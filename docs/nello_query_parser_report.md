@@ -615,5 +615,115 @@ I risultati sperimentali sui 3 punti sono nettissimi e coerenti tra retrieval (`
 
 ## Step S7 — Test Unitari, Consolidamento e Materiale Finale per Overleaf
 
-> *Da compilare al termine di Step S7 (prima della PR su `dev`).*
-> Contenuti previsti: copertura di `tests/unit/test_query_parser.py`, tabelle finali pronte per LaTeX, 2–3 casi qualitativi esemplificativi (successo e fallimento) pronti per il paper e le slide.
+**Stato**: `DONE` · **Checkpoint Git**: tag `qp-s7` (`feat/query-parser`) · **Data**: `2026-12-27`  
+**Artefatti aggiunti/verificati**: `tests/unit/test_query_parser.py` (`28/28` test passati in `1,16 s`), `docs/nello_query_parser_report.md` (completo `S0`–`S7`), `docs/nello_query_parser_plan.md` (tutti gli step `[x] DONE`).
+
+### S7.1 — Suite di test unitari (`tests/unit/test_query_parser.py`) e audit pre-PR
+
+La suite in `tests/unit/test_query_parser.py` esegue **28 test unitari 100% offline** (`pytest tests/unit/test_query_parser.py -v` → **`28 passed in 1,16 s`**, zero chiamate LLM/GPU, zero accesso all'`holdout`), coprendo 8 aree critiche:
+1. **Contratto Pydantic v2 (`4` test)**: round-trip su chiavi esatte `{operation, target_output, params}`, deduplica `target_output`, rifiuto campi extra (`extra="forbid"`), rifiuto `operation` invalida o `hint`/`value` vuoti, coerenza enum in `json_schema_strict()`.
+2. **Fallback difensivo & factory (`5` test)**: `NullQueryParser`, `enabled=False`, query vuote, eccezioni/timeout (`TimeoutError` → `None` senza mai far crashare la pipeline), backend sconosciuto.
+3. **Baseline deterministica & helper scalari (`3` test)**: `infer_scalar_type_and_value` (inclusa preservazione zeri iniziali `"007"` → `str`), `detect_operation_rules`, estrazione numeri prima del punto fermo, virgolette, date e stagioni.
+4. **`LLMQueryParser` con mock client (`4` test)**: registro prompt `v1`/`v2`/`v3` + default `v3`, sanitizzazione `value=""`, fallback automatico `json_schema` → `json_object` + estrazione JSON da blocco Markdown, fallback a `None` su testo malformato.
+5. **`HybridQueryParser` & guardrail (`5` test)**: `is_value_grounded_in_query` (numeri, numeri a parole, date testuali, rimozione allucinazioni), rimozione meta-noise (`sort_order`/`highest`) e leak `target_output`, rescue stringhe virgolettate, strip wildcard SQL `%`, disambiguazione `highest proportion` (`max`) vs `percentage of` (`other`), condivisione cache su disco con `LLMQueryParser` (0 chiamate duplicate).
+6. **Persistenza & isolamento cache su disco (`1` test)**: scrittura atomica, ricaricamento tra istanze (`0` nuove chiamate) e isolamento per `cache_namespace`.
+7. **Helper di integrazione S6 (`5` test)**: `extract_tool_schema_info` su MCP dict, AST dict e `StructuredTool`/Pydantic `args_schema`; `infer_tool_operations` (evita falsi positivi su `phone_number` e `highest number of`); `score_tools_with_parsed_query` (`[0, 1]`, `0,5` neutro su `None`); `apply_parsed_query_rerank` su tutti i 5 modi (`off`, `pre`, `post_top20`, `tool_call`, `pre+tool_call`) + pinning `query_*`; `format_parsed_query_for_prompt`.
+8. **Protezione anti-leakage (`1` test)**: verifica che `load_allowed_domains(..., "holdout")` sollevi sempre `ValueError` e che `dev_ablation` (`6`) ⊂ `dev` (`32`).
+
+**Audit del branch `feat/query-parser` rispetto a `dev`**:
+- **Zero file condivisi del repo modificati**: tutte le modifiche sono isolate in `agents/custom/`, `scripts/`, `tests/unit/test_query_parser.py` e `docs/nello_query_parser_*.md`.
+- **Zero file temporanei, dataset o segreti nel diff** (`.env`, `data/`, `output/` correttamente ignorati da `.gitignore`).
+- Branch pronto per apertura manuale della **PR verso `dev`**.
+
+---
+
+### S7.2 — Snippet LaTeX pronti per il report Overleaf (max 6 pagine)
+
+#### Tabella LaTeX 1 — Valutazione Standalone Query Parser (`dev`, `n=1.546` query, 32 domini)
+
+```latex
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Parser} & \textbf{Schema} & \textbf{Op Acc} & \textbf{Rec (Expl/All)} & \textbf{Prec (GT/Grd)} & \textbf{F1} & \textbf{Type (Str/Tol)} & \textbf{Lat. (ms)} \\
+\midrule
+Empty stub (\texttt{R00a})          & 100.0 &  9.57 &  0.00 /  0.00 &  ---  /  ---  &  0.00 &  ---  /  ---  & 0.004 \\
+Rule-Based (\texttt{R01a})          & 100.0 & 83.96 & 63.01 / 55.60 & 78.57 / 99.86 & 69.93 & 90.59 / 99.91 & 0.058 \\
+LLM pure v3 (\texttt{R08}, 7B)      & 100.0 & 87.39 & 82.19 / 73.13 & 68.13 / 96.30 & 74.50 & 92.63 / 99.93 & 1107.2 \\
+\textbf{Hybrid v3 (\texttt{R09})}   & \textbf{100.0} & \textbf{87.97} & \textbf{82.19} / 72.63 & 73.18 / \textbf{99.85} & \textbf{77.42} & \textbf{92.78 / 99.93} & \textbf{0.042*} \\
+\textit{Unseen 26 dom. ($n{=}1324$)} & 99.85 & 88.44 & 82.69 / 73.47 & 73.47 / 99.94 & 77.81 & 92.93 / 99.92 & 0.042* \\
+\bottomrule
+\end{tabular}
+\caption{Standalone Query Parser evaluation on VAKRA Task~2 Dev-Set (32 domains, 1{,}546 queries; \texttt{Qwen2.5-7B-Instruct}). *Cached latency.}
+\label{tab:qp-standalone}
+\end{table}
+```
+
+#### Tabella LaTeX 2 — Ablation sui 3 punti della pipeline (`R10` Retrieval `dev` `n=1.546` + `R11` `tool_call` `dev_ablation` `n=222`)
+
+```latex
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lccccccc}
+\toprule
+& \multicolumn{3}{c}{\textbf{Retrieval (\texttt{dev}, $n{=}1546$)}} & \multicolumn{4}{c}{\textbf{Tool Call (\texttt{dev\_ablation}, $n{=}222$, $K{=}20$)}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-8}
+\textbf{Placement Mode} & \textbf{MRR} & \textbf{R@5} & \textbf{R@20} & \textbf{R@20} & \textbf{Tool Acc} & \textbf{Schema} & \textbf{Full EM (Norm)} \\
+\midrule
+\texttt{off} (MiniLM baseline)        & 0.5906 & 75.81 & 92.63 & 85.59 & 60.36 & 94.14 & 53.60 \\
+\texttt{post\_top20} ($\alpha{=}0.40$) & 0.6539 & 82.73 & 92.63 & 85.59 & 61.71 & 93.24 & 52.25 \\
+\texttt{tool\_call} (soft hint only)  & 0.5906 & 75.81 & 92.63 & 85.59 & 63.51 & 94.14 & 54.95 \\
+\texttt{pre} ($\alpha{=}0.40$)        & 0.6905 & \textbf{86.55} & \textbf{97.02} & \textbf{94.14} & 64.41 & 93.69 & 56.31 \\
+\textbf{\texttt{pre+tool\_call}}      & \textbf{0.6905} & \textbf{86.55} & \textbf{97.02} & \textbf{94.14} & \textbf{68.02} & \textbf{95.95} & \textbf{58.11} \\
+\bottomrule
+\end{tabular}
+\caption{Pipeline placement ablation for the Structured Query Parser (\texttt{Hybrid v3}). Soft pre-shortlisting combined with soft tool-call hints (\texttt{pre+tool\_call}) achieves super-additive gains with zero net token overhead (+2 tokens).}
+\label{tab:qp-integration}
+\end{table}
+```
+
+---
+
+### S7.3 — 3 casi qualitativi reali (pronti per paper e discussione da 20 minuti)
+
+1. **Successo #1 — Punto 1 (`pre`) recupera un shortlister miss (`hockey`, 206 API)**:
+   - *Query*: *"Among the players who won an award in the year 1983, how many of them play the position of goalie?"*
+   - *`parsed_query` (`Hybrid v3`)*: `operation="count"`, `params=[year=1983 (int), position="goalie" (str)]`.
+   - *`off_baseline`*: `all-MiniLM-L6-v2` lascia `get_count_players_by_position_and_year` **fuori dai top-20** → l'LLM non vede l'API giusta e non effettua alcuna chiamata (`None`).
+   - *`pre+tool_call`*: lo score soft (`op=count` + 2 parametri `(str, int)`) porta `get_count_players_by_position_and_year` nei top-20 → l'LLM la seleziona e compila correttamente `pos="G", year="1983"`.
+
+2. **Successo #2 — Punto 3 (`tool_call` hint) disambigua API quasi identiche nei top-20 (`computer_student`)**:
+   - *Query*: *"How many people teaches course no.11?"* (l'API giusta `get_instructor_count_by_course` è già nei top-20).
+   - *`off_baseline`*: `Qwen2.5-7B` si confonde e chiama `get_instructors_by_course_level(courseLevel1="Level_11", courseLevel2="Level_11")`.
+   - *`tool_call_hint_only`*: l'hint strutturato (`Requested operation: count`, `course = 11 (int)`) guida l'LLM su `get_instructor_count_by_course(course_id=11)` (**ExactMatch esatto**).
+
+3. **Limite strutturale — Perché `PARTIAL_GO` + segnali *soft* (e mai filtri *hard*) (`address` & `bike_share_1`)**:
+   - *Query A (`address`)*: *"In the state where Lisa Murkowski is the representative, how many cities have zero employees?"* → `Hybrid v3` estrae `["Lisa Murkowski", 0]` (semanticamente perfetto), ma il GT richiede `first_name="Murkowski", last_name="Lisa"` (splittati e invertiti nello schema!).
+   - *Query B (`bike_share_1`)*: *"What is the longest trip duration that started and ended August 29, 2013?"* → `Hybrid v3` estrae `["2013-08-29"]`, mentre il GT richiede `start_date_pattern="8/29/2013%"` e `end_date_pattern="8/29/2013%"` duplicati.
+   - *Lezione progettuale*: insieme all'`11,75%` di parametri impliciti DB (es. `Yes`/`1`/`0`/`limit=1`), questi casi spiegano perché il tetto standalone automatico sta sotto il `95%` e perché **usare il parser come segnale soft continuo `[0, 1]`** (anziché filtro booleano di esclusione) è la scelta architetturale vincente.
+
+---
+
+### S7.4 — Guida rapida di integrazione per il team (1 riga)
+
+```python
+from agents.custom.query_parser import (
+    create_query_parser,
+    score_tools_with_parsed_query,      # Riccardo (scorers.py) / Matilde (hybrid_shortlister.py)
+    apply_parsed_query_rerank,          # Matilde: mode="pre" (o "off"), alpha=0.40
+    format_parsed_query_for_prompt,     # Jacopo (tool_executor.py): soft hint nel prompt
+)
+
+# Usa la cache Dev-Set completa (1.546/1.546) a costo GPU zero (0,04 ms/query):
+qp = create_query_parser(
+    "hybrid",
+    prompt_version="v3",
+    cache_path="output/cache_qp_qwen7b_v3.json",
+)
+parsed = qp.parse(query)  # dict conforme al contratto, oppure None se disabilitato/errore
+qp_scores = score_tools_with_parsed_query(tools, parsed)  # dict[tool_name, float in 0..1]
+hint_text = format_parsed_query_for_prompt(parsed)        # "" se parsed is None
+```

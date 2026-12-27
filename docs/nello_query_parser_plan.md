@@ -17,9 +17,9 @@ report_doc: docs/nello_query_parser_report.md   # report tecnico vivo paper-read
 git_base_branch: dev
 git_work_branch: feat/query-parser        # attivo, allineato a dev (476ac85)
 current_step: S7
-current_step_status: PENDING              # PENDING | IN_PROGRESS | BLOCKED | DONE | ROLLED_BACK
-last_completed_step: S6
-last_good_checkpoint: qp-s6               # tag leggero sul commit checkpoint [S6] in feat/query-parser
+current_step_status: DONE                 # PENDING | IN_PROGRESS | BLOCKED | DONE | ROLLED_BACK
+last_completed_step: S7
+last_good_checkpoint: qp-s7               # tag leggero sul commit checkpoint [S7] in feat/query-parser
 go_no_go_decision: PARTIAL_GO             # PENDING | GO | PARTIAL_GO | NO_GO
 recommended_integration_mode: pre+tool_call  # S6 winner: alpha=0.40 -> R@20 97.02%, ToolAcc +7.66pp, EM +4.51pp
 target_accuracy: "~95%"
@@ -123,7 +123,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | **S4** | `LLMQueryParser` (Structured Output + Few-Shot) + ibrido post-processing + cache | `[x]` | S3 | `qp-s4` | `R02`/`R03` (`v1`, `dev_ablation` 222q): `Hybrid` Schema `100%`, Op `78,38%`, Rec Expl `79,12%` (`+11,25 pp`), Grd Prec `99,38%`, Type `91,41/100%` |
 | **S5** | Error analysis iterativa + verifica target ~95% + Gate Go/No-Go | `[x]` | S4 | `qp-s5` | **`PARTIAL_GO`**: `R09` (`Hybrid v3`, full `dev` 1.546q): Schema `100%`, Op `87,97%`, Rec Expl `82,19%`, Prec `73,18/99,85%`, Type `92,78/99,93%`, zero overfitting su 26 unseen |
 | **S6** | Test di integrazione nei 3 punti pipeline (a priori / post top-20 / tool call) | `[x]` | S5 | `qp-s6` | **Vincitore `pre+tool_call` (`a=0,40`)**: `dev` R@20 `92,63→97,02%`, R@5 `75,81→86,55%`, MRR `0,5906→0,6905`; `tool_call` ToolAcc `+7,66 pp` (`68,02%`), EM `+4,51 pp` (`58,11%`) |
-| **S7** | Test unitari, export tabelle report Overleaf e PR pulita su `dev` | `[ ]` | S5/S6 | `—` | — |
+| **S7** | Test unitari, export tabelle report Overleaf e PR pulita su `dev` | `[x]` | S5/S6 | `qp-s7` | `28/28` unit test passati (`1,16 s`), tabelle LaTeX + 3 esempi qualitativi in report; pronto per PR manuale di Nello su `dev` |
 
 ---
 
@@ -278,18 +278,13 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 ---
 
 ### Step S7 — Test Unitari, Documentazione Report Overleaf & PR su `dev`
-- **Stato**: `[ ] PENDING`
+- **Stato**: `[x] DONE` *(branch pronto e verificato; apertura PR verso `dev` lasciata a Nello come richiesto)*
 - **Obiettivo**: chiudere il modulo con test automatici, codice pulito e materiale pronto per il report finale (max 6 pagine) e la discussione (20 min).
 - **Attività**:
-  - [ ] Scrivere `tests/unit/test_query_parser.py` coprendo:
-    - validazione schema `ParsedQuery` e conformità al contratto;
-    - fallback pulito a `None` su JSON malformato / eccezione / timeout;
-    - grounding check e normalizzazione tipi del post-processing;
-    - funzionamento cache su disco (hit/miss);
-    - parser disabilitato (`enabled=False` → `None`).
-  - [ ] Eseguire `pytest tests/unit/test_query_parser.py -v` e verificare 100% pass.
-  - [ ] Preparare un mini-riepilogo (1 tabella + 2–3 esempi qualitativi successo/fallimento) pronto da incollare nel report Overleaf.
-  - [ ] Pulire file temporanei, verificare `git status` e `git diff dev..feat/query-parser`, e aprire PR verso `dev`.
+  - [x] Scritto `tests/unit/test_query_parser.py` (`28` test 100% offline) coprendo contratto Pydantic, fallback difensivo `None`, `RuleBasedQueryParser`, `LLMQueryParser` (mock + fallback `json_schema`→`json_object` + sanitizzazione `value=""`), guardrail `HybridQueryParser`, persistenza/isolamento cache su disco, helper di integrazione S6 e blocco anti-leakage su `holdout`.
+  - [x] Eseguito `.\.venv\Scripts\pytest.exe tests/unit/test_query_parser.py -v` → **`28 passed in 1,16 s`** (100% pass).
+  - [x] Completata Sezione `S7` di `docs/nello_query_parser_report.md` con 2 tabelle LaTeX pronte per Overleaf, 3 casi qualitativi reali (2 successi `R11` + 1 limite strutturale `R09`) e guida copy-paste per Riccardo/Matilde/Jacopo/Alessio.
+  - [x] Verificati `git status` e `git diff dev..feat/query-parser` (zero file condivisi toccati, zero temporanei/segreti); commit `[S7]` + tag `qp-s7` pronti per la PR manuale di Nello verso `dev`.
 - **Exit Criteria**:
   - Tutti i test unitari passano.
   - Nessun file temporaneo o chiave segreta nel diff.
@@ -353,3 +348,4 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **2026-12-27 [S4 — DONE]**: Implementati `LLMQueryParser` (`PROMPT_REGISTRY["v1"]` con 8 few-shot sintetici domain-agnostic, `json_schema` strict + fallback `json_object`, cache su disco `sha256`) e `HybridQueryParser` (4 guardrail deterministici + condivisione cache LLM a zero chiamate duplicate), più flag CLI in `scripts/eval_query_parser.py`. Scelta metodologica **KISS (Opzione A)**: iterazioni rapide `v1`→`v2`→`v3` su `dev_ablation` (`222` query, `~5 min/run` su RTX 4050) e singola run completa su tutto `dev` (`1.546` query, `~30 min`) solo sulla configurazione vincente congelata in `S5`. Risultati su `dev_ablation`: `R02` (`LLM v1`) porta `Param Recall Expl` a `79,52%` (`+11,65 pp` vs `R01b`, `100%` Schema, `100%` Type tolerant, `1,36 s/query`); `R03` (`Hybrid v1`, `0,085 ms` cached) migliora 5 metriche su `R02` (`Grounded Prec` `95,82%`→`99,38%`, `Prec GT` `59,70%`→`61,88%`, `Type Strict` `90,00%`→`91,41%`, `ArgCnt Exact` `58,11%`→`60,81%`, `Op` `77,93%`→`78,38%`). Ispezione errori: molti "errori" sono match semantici contro codici DB abbreviati (`8` vs `Year_8`, `California` vs `CA`, `forward`/`goalie` vs `F`/`G`) o rumore GT (`computer_student`), mentre 3 difetti reali di `v1` sono subito attaccabili in `S5` (`v2`): 11 `"other"` spuri su `list`, nomi entità generici nei `params`, e `sum` (`0/10`). Aggiornata Sezione S4 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S5 (Error analysis iterativa `v2`/`v3` + run completa `dev` + Gate Go/No-Go)**.
 - **2026-12-27 [S5 — DONE | GATE: PARTIAL_GO]**: Completata error analysis esaustiva di `R03`, eseguite 2 iterazioni disciplinate (`v2` → `R04`/`R05`, `v3` → `R06`/`R07`, più ablation guardrail `R03b`) su `dev_ablation`, selezionato `HybridQueryParser v3` (`DEFAULT_PROMPT_VERSION = "v3"`) e valutato su tutte le **`1.546` query di `dev`** (`R08`/`R09`, cache completa `1.546/1.546` in `output/cache_qp_qwen7b_v3.json` dopo fix sanitizzazione `value=""`). Risultati finali `R09` (`dev` 1.546): `Schema 100,0%`, `Op Acc 87,97%` (`90–94%` su `avg`/`count`/`max`/`list`), `Param Recall Expl 82,19%` (`+19,18 pp` vs `R01a`; `+47,6 pp` su `single_word`, `+41,0 pp` su `date`, `+40,6 pp` su `multi_word`), `Prec GT 73,18%`, `Grounded Prec 99,85%`, `Type 92,78% strict / 99,93% tolerant`, `ArgCnt Exact 71,22%` (`MAE 0,345`). **Controllo zero overfitting**: sui `26` domini `dev` (`1.324` query) mai toccati in S5, `R09` segna `Op 88,44%`, `Rec Expl 82,69%`, `Grounded Prec 99,94%`, `ArgCnt Exact 72,05%` (superiore a `dev_ablation`). **Decisione Gate: `PARTIAL_GO`** — schema/tipi/grounding/operazioni top-4 eccellenti, ma gap strutturale rispetto a `95%` su codici DB/parametri impliciti (`11,75%`) → in **Step S6** integrare solo **segnali soft** verificati in ablation nei 3 punti della pipeline (`off | pre | post_top20 | tool_call`), mai filtri hard. Aggiornata Sezione S5 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S6**.
 - **2026-12-27 [S6 — DONE | WINNER: `pre+tool_call`, `alpha=0,40`]**: Implementati in `agents/custom/query_parser.py` gli helper di integrazione *soft* pronti per il team (`score_tools_with_parsed_query`, `apply_parsed_query_rerank`, `format_parsed_query_for_prompt`, `INTEGRATION_MODES`) e lo script di valutazione `scripts/eval_query_parser_integration.py` (cataloghi MCP esatti offline dai file FastAPI senza leggere SQL; parità `100,0%` verificata contro i numeri live MCP della baseline di Jacopo). Risultati schiaccianti e coerenti: (1) **Retrieval (`R10`/`R10b`, `dev` `1.546`q)**: `pre` (`Hybrid v3`, `a=0,40–0,45`) porta `R@20` da `92,63%` a **`97,02%`** (`-60%` miss; `music_tracker 63,2→94,7%`, `computer_student 78,6→92,9%`), `R@5` da `75,81%` a **`86,55%`** (`+10,74 pp`), `MRR` da `0,5906` a **`0,6916`**, con `R@10=92,63%` uguale alla baseline `R@20` e zero overfitting sui 26 domini unseen (`R@20=97,36%`); tutti e 4 i sotto-segnali (`op`, `count`, `type`, `lexical`) contribuiscono positivamente; `Hybrid v3` batte `RuleBased` (`+0,0326 MRR`, `+1,61 pp R@20`) e `pre` batte nettamente `post_top20`. (2) **Tool Call (`R11`, `dev_ablation` `222`q, `Qwen2.5-7B` `--jinja`, `top_k=20`)**: **`pre+tool_call` (`pre_a40_plus_hint`)** ottiene sinergia super-additiva vincendo su tutte le metriche (`ToolAcc 60,36→68,02%` `+7,66 pp`, `Full EM Norm 53,60→58,11%` `+4,51 pp`, `Schema Valid 95,95%`, `Called 98,65%`, `+2` token netti), mentre `post_top20` peggiora `Full EM` (`-1,35 pp`) e viene scartato. Aggiornata Sezione S6 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S7 (Test unitari `pytest`, consolidamento Overleaf e PR su `dev`)**.
+- **2026-12-27 [S7 — DONE | MODULO PRONTO PER PR SU `dev`]**: Scritta ed eseguita la suite completa `tests/unit/test_query_parser.py` (**`28/28` test passati in `1,16 s`**, 100% offline, copertura completa di contratto Pydantic, fallback difensivi, `RuleBased`, `LLM` mock + fallback `json_schema`→`json_object`, guardrail `Hybrid`, persistenza cache, helper S6 e blocco anti-leakage `holdout`). Completata Sezione `S7` di `docs/nello_query_parser_report.md` con 2 tabelle LaTeX pronte per Overleaf, 3 casi qualitativi reali e snippet di integrazione per il team. Verificato `git diff dev..feat/query-parser` pulito (zero file condivisi toccati, zero temporanei/segreti). Creato commit checkpoint `[S7]` + tag `qp-s7`; apertura PR verso `dev` lasciata manualmente a Nello.
