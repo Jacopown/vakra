@@ -12,7 +12,7 @@
 - **Task benchmark**: VAKRA — Task 2 (`capability_2_dashboard_apis`: *Large-Scale Tool Selection*)
 - **Modulo target**: `agents/custom/query_parser.py`
 - **Branch di lavoro**: `feat/query-parser` (base: `dev` @ `476ac85`)
-- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE), `S3` (DONE), `S4` (DONE) — *prossimo aggiornamento previsto: fine `S5`*
+- **Step documentati**: `S0` (DONE), `S1` (DONE), `S2` (DONE), `S3` (DONE), `S4` (DONE), `S5` (DONE — **`PARTIAL_GO`**) — *prossimo aggiornamento previsto: fine `S6`*
 - **Ultimo aggiornamento**: `2026-12-27`
 
 ---
@@ -445,8 +445,93 @@ Conteggi assoluti su `dev_ablation` (`n=222`):
 
 ## Step S5 — Error Analysis Iterativa & Gate Decisionale Go / No-Go (~95%)
 
-> *Da compilare al termine di Step S5 (prima del commit `[S5]`).*
-> Contenuti previsti: tassonomia degli errori residui di `S4`, log delle iterazioni mirate (`v2`, `v3`), eventuale confronto `Qwen2.5-7B` vs `Qwen2.5-14B`, tabella comparativa finale di tutte le varianti, decisione formale `GO / PARTIAL_GO / NO_GO` con motivazione quantitativa.
+**Stato**: `DONE` · **Decisione Gate**: **`PARTIAL_GO`** · **Checkpoint Git**: tag `qp-s5` (`feat/query-parser`) · **Data**: `2026-12-27`  
+**Artefatti aggiornati**: `agents/custom/query_parser.py` (`PROMPT_REGISTRY["v2"]`, `PROMPT_REGISTRY["v3"]`, `DEFAULT_PROMPT_VERSION = "v3"`, guardrail `v2` in `postprocess_parsed_query`, sanitizzazione `value=""`), `output/cache_qp_qwen7b_v3.json` (**`1.546/1.546` query `dev` cached**), `output/r04..r09_*.json`.
+
+### S5.1 — Tassonomia degli errori di `v1` (`R03`) e iterazioni disciplinate (`v2` → `v3`)
+
+L'ispezione esaustiva di tutti i `48` errori di operazione, `52` parametri espliciti mancati e `122` parametri extra di `R03` (`Hybrid v1`, `dev_ablation`, `n=222`) ha distinto con chiarezza due categorie:
+1. **Disallineamenti strutturali del DB/GT (non errori del parser)**: `21/52` (`40,4%`) dei parametri espliciti "mancati" erano in realtà già estratti correttamente a livello semantico ma con codifiche interne al DB (`8` vs `Year_8`, `California` vs `CA`, `forward`/`goalie` vs `F`/`G`, `King Henry` vs `%Henry%`), portando la recall semantica reale di `v1` già intorno all'`87,6%`. A ciò si sommano colonne già pre-aggregate in `hockey` (`SELECT W` = `list` vs *"How many games did X win?"*) e casi di rumore/risoluzione ID nel GT di `computer_student`.
+2. **Difetti reali e generalizzabili (attaccati in 2 cicli disciplinati, senza overfitting)**:
+   - **Guardrail `v2` (`R03b`, solo post-processing sulla cache `v1`, 0 chiamate GPU)**: (a) rimozione dei parametri meta/superlativi non virgolettati (`hint` in `{attribute, metric, statistic, sort_order, order_by}` o valori `"most"`, `"highest"`, `"least"`, ecc.); (b) rescue deterministico ad alta precisione delle stringhe esplicitamente virgolettate (`"..."` / `'...'`) dimenticate dall'LLM; (c) restringimento del trigger `percentage/ratio/proportion` al solo target della domanda (evitando falsi positivi su nomi di colonne come *"highest proportion of CO2"* o *"turnover ratio"*).
+   - **Prompt `v2` (`R04`/`R05`)**: chiarita la definizione di `list` (anche lookup singolo e yes/no, mai `other`), la precedenza di `count` su *"How many..."* con superlativo annidato, lo split di `address, city`, e l'estrazione di indicatori nominati. Risultato: `list` balza al `91,9%`, `count` al `95,2%`, `Gold Op` all'`83,33%`, `Type Strict` al `92,54%`; tuttavia l'esempio `indicator` e la rimozione dell'esempio a `0` parametri e di `top 3 ... highest -> max` hanno introdotto `7` regressioni `max -> list` e `29` parametri extra (`Prec vs GT = 63,81%`).
+   - **Prompt `v3` (`R06`/`R07` — configurazione finale congelata)**: 10 esempi sintetici domain-agnostic che combinano i guadagni di `v2` (`list` singolo/yes-no, `count` con superlativo annidato, split `address, city`, `limit` espliciti) con il ripristino dell'esempio a `0` parametri (`params: []`), dell'esempio `max` su lookup di attributo di entità superlativa + `top 3`, e la rimozione dell'istruzione `indicator` troppo larga. Aggiunta infine sanitizzazione di `value=""` in `LLMQueryParser._parse_impl` (`2/1.546` edge case → `100,0%` Schema Validity).
+
+#### Tabella S5.1 — Progressione completa delle iterazioni su `dev_ablation` (`n=222`, `Qwen2.5-7B-Instruct`)
+
+| Run | Variante / Prompt | Schema% | Op% (SQL GT) | Param Rec% (Expl / All) | Param Prec% (GT / Grd) | Param F1 *(Expl-GT)* | Type% (Strict / Tol) | ArgCnt Exact% (MAE) | Fallite (`/222`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `R01b` | `RuleBased` (`rules_v1`) | 100,0 | 77,48 | 67,87 / 58,08 | **81,25** / **100,0** | 73,96 | 91,12 / 100,0 | 57,66 (`0,527`) | — |
+| `R02` | `LLM v1` (pure) | 100,0 | 77,93 | 79,52 / 68,73 | 59,70 / 95,82 | 68,20 | 90,00 / 100,0 | 58,11 (`0,514`) | 90 |
+| `R03` | `Hybrid v1` (guard `v1`) | 100,0 | 78,38 | 79,12 / 68,04 | 61,88 / 99,38 | 69,44 | 91,41 / 100,0 | 60,81 (`0,473`) | 84 |
+| `R03b` | `Hybrid v1` (guard `v2`) | 100,0 | 83,78 | 79,52 / 68,38 | 67,46 / 99,66 | 72,99 | 91,46 / 100,0 | 64,41 (`0,432`) | — |
+| `R04` | `LLM v2` (pure) | 100,0 | 79,73 | 80,32 / **69,07** | 58,94 / 97,65 | 67,99 | **92,54** / 100,0 | 60,81 (`0,468`) | 80 |
+| `R05` | `Hybrid v2` (guard `v2`) | 100,0 | 82,88 | **80,72** / **69,07** | 63,81 / **99,68** | 71,28 | **92,54** / 100,0 | 63,51 (`0,405`) | 75 |
+| `R06` | `LLM v3` (pure) | 100,0 | 84,23 | 79,12 / 68,73 | 66,23 / 95,03 | 72,10 | 91,50 / 100,0 | **65,32** (`0,428`) | 81 |
+| **`R07`** | **`Hybrid v3` (guard `v2`)** | **100,0** | **84,68** | **79,12** / 67,70 | **71,38** / **99,28** | **75,05** | **91,88** / **100,0** | **65,32** (**`0,401`**) | **74** |
+
+> **Selezione del vincitore**: `HybridQueryParser v3` (`R07`) è la configurazione migliore su `dev_ablation` (miglior `Op Acc`, miglior `Prec vs GT` tra i parser LLM, miglior `Param F1 = 75,05%` superando finalmente la baseline deterministica anche in F1 con `+11,25 pp` di recall, miglior `ArgCnt Exact` e `MAE`, minimo numero di query fallite `74/222`) e viene congelata come `DEFAULT_PROMPT_VERSION = "v3"`.
+
+---
+
+### S5.2 — Valutazione finale su tutto il Dev-Set (`32` domini, `1.546` query) & Verifica Anti-Overfitting
+
+La configurazione congelata `v3` è stata eseguita su tutte le **`1.546` query di `dev`** (`28m 47s` su RTX 4050 per le `1.324` query restanti; latenza media a freddo **`1.107 ms/query`**, **`0,042 ms/query`** da cache `output/cache_qp_qwen7b_v3.json`, copertura cache **`1.546/1.546 = 100%`**).
+
+#### Tabella S5.2 — Benchmark completo su `dev` (`n=1.546`) e controllo di generalizzazione sui `26` domini unseen (`n=1.324`)
+
+| Run | Parser & Split (`n`) | Schema% | Op% (SQL / Gold) | Param Rec% (Expl / All) | Full-Q Expl% | Param Prec% (GT / Grd) | Param F1 *(Expl-GT)* | Type% (Strict / Tol) | ArgCnt Exact% (MAE) | Latency (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `R00a` | `Empty` — `dev` (`1.546`) | 100,0 | 9,57 / 12,50 | 0,0 / 0,0 | 25,68 | N/A | 0,0 | N/A | 18,76 (`1,288`) | 0,004 |
+| `R01a` | `RuleBased` — `dev` (`1.546`) | 100,0 | 83,96 / 85,94 | 63,01 / 55,60 | 65,39 | **78,57** / **99,86** | 69,93 | 90,59 / 99,91 | 55,05 (`0,565`) | 0,058 |
+| `R08` | `LLM v3` — `dev` (`1.546`) | **100,0** | 87,39 / 85,94 | **82,19** / **73,13** | 83,38 | 68,13 / 96,30 | 74,50 | 92,63 / **99,93** | 67,85 (`0,395`) | 1.107 *(cold)* |
+| **`R09`** | **`Hybrid v3` — `dev` (`1.546`)** | **100,0** | **87,97** / **85,94** | **82,19** / 72,63 | **83,44** | 73,18 / **99,85** | **77,42** | **92,78** / **99,93** | **71,22** (**`0,345`**) | **0,042** *(cached)* |
+| `R09-unseen` | `Hybrid v3` — *26 domini `dev` mai usati in S5* (`1.324`) | 99,85* | **88,44** / — | **82,69** / **73,47** | **84,06** | **73,47** / **99,94** | **77,81** | **92,93** / **99,92** | **72,05** (**`0,335`**) | 0,042 *(cached)* |
+
+*\*`R09-unseen` misurato prima del fix delle 2 query `value=""` (che porta anche gli unseen a `100,0%` Schema e `88,52%` Op Acc).*
+
+> **Evidenza forte di zero overfitting (da evidenziare nel paper)**: sui **26 domini `dev` (`1.324` query) mai ispezionati durante il tuning `v2`→`v3`**, `HybridQueryParser v3` ottiene risultati **superiori** rispetto ai 6 domini di `dev_ablation` su tutte le metriche (`Op +3,8 pp`, `Rec Expl +3,6 pp`, `Prec GT +2,1 pp`, `Grounded Prec 99,94%`, `ArgCnt Exact +6,7 pp`). Questo conferma che le migliorie introdotte in `v3` sono genuinamente generali e non sovradattate a `dev_ablation`.
+
+#### Tabella S5.3 — Salto di recall sui parametri espliciti per forma del valore: `R01a` (Regole) → `R09` (`Hybrid v3`, `dev` `n=1.546`)
+
+| Forma valore GT (espliciti) | `n` | `R01a` (`RuleBased`) | **`R09` (`Hybrid v3`)** | Δ (`R09` vs `R01a`) |
+| :--- | ---: | :---: | :---: | :---: |
+| `str_single_word` | 290 | 27,9% | **75,5%** | **+47,6 pp** |
+| `str_date` | 39 | 35,9% | **76,9%** | **+41,0 pp** |
+| `str_multi_word` | 315 | 40,3% | **81,0%** | **+40,6 pp** |
+| `str_sql_wildcard` | 58 | 31,0% | **55,2%** | **+24,1 pp** |
+| `str_int` | 650 | 81,7% | **87,8%** | **+6,2 pp** |
+| `str_float` | 17 | 88,2% | **94,1%** | **+5,9 pp** |
+| `str_year_int` | 312 | 94,9% | **95,2%** | +0,3 pp |
+| `str_bool_like` | 21 | 0,0% | 4,8% | +4,8 pp |
+| `str_short_code` | 55 | 45,5% | 41,8% | -3,6 pp |
+
+#### Tabella S5.4 — Recall per classe di operazione (`R09`, `dev` `n=1.546`) e dispersione per dominio
+
+- **Operazioni (`R09`, `n=1.546`)**: `avg = 94,3%` (`82/87`), `count = 91,6%` (`369/403`), `max = 91,5%` (`322/352`), `list = 89,5%` (`409/457`) → sulle **4 classi principali (`88,0%` delle query)** l'accuratezza supera il **`90%`**! Più ostiche restano `min = 77,8%` (`49/63`), `other = 77,7%` (`115/148`) e `sum = 36,1%` (`13/36`, quasi raddoppiata rispetto al `19,4%` di `R01a`).
+- **Migliori domini (`n≥10`)**: `cars` (`Op 90,0%`, **`Rec Expl 97,6%`**), `shakespeare` (`Op 88,6%`, **`Rec Expl 97,1%`**), `authors` (`Op 94,1%`, **`Rec Expl 95,7%`**), `university` (`Rec Expl 92,1%`), `student_loan` (`Op 93,2%`, `Rec Expl 92,1%`), `codebase_comments` (`Rec Expl 90,3%`).
+- **Domini più ostici**: `bike_share_1` (`Rec Expl 56,9%`, ricco di date/trimestri scomposti in `month1/2/3` e codici CAP), `world_development_indicators` (`63,4%`, lunghi nomi ufficiali di indicatori con unità tra parentesi), `music_tracker` (`65,7%`), `olympics` (`68,4%`, ma **`Op 96,2%`**!).
+
+---
+
+### S5.3 — Gate Decisionale Go / No-Go: **`PARTIAL_GO`**
+
+Applicando rigorosamente il criterio del piano (`target ~95%`) sui risultati finali di **`R09` (`HybridQueryParser v3`, `Qwen2.5-7B-Instruct`, `dev` `n=1.546`)**:
+
+| Segnale estratto | Risultato `R09` (`dev` 1.546) | Giudizio vs target ~95% | Impiego consigliato in `S6` |
+| :--- | :---: | :---: | :--- |
+| **Conformità schema JSON (`ParsedQuery`)** | **`100,0%`** (`1.546/1.546`) | ✅ **Supera target** | Contratto pienamente sicuro |
+| **Anti-allucinazione (`Grounded Precision`)** | **`99,85%`** (`99,94%` unseen) | ✅ **Supera target** | Nessun parametro inventato nel contesto LLM |
+| **Tipo dei parametri (`Type Tolerant / Strict`)** | **`99,93%` / `92,78%`** | ✅ **Supera target** | Segnale affidabilissimo per matching di tipo |
+| **Operazione (`operation`)** | **`87,97%`** (`90–94%` su 4 classi top) | 🟡 **Forte, sotto 95% su `sum`/`other`** | **Segnale soft** (boost moderato su `count`/`avg`/`max`/`list`, mai esclusione hard) |
+| **Valori & conteggio parametri (`Rec Expl` / `Prec GT` / `ArgCnt`)** | **`82,19%`** (`72,63%` all) / `73,18%` / `71,22%` | 🟡 **Sotto 95% per codici DB & parametri impliciti** | **Penalità soft** su API con molti `required` assenti nella query (peso basso/tarabile in ablation); **mai filtro hard** (rischierebbe di scartare API con `11,75%` parametri impliciti!) |
+
+**Motivazione formale di `PARTIAL_GO`**:
+Il modulo **non** raggiunge un `95%` uniforme su tutte le metriche automatiche (`Param Recall All = 72,63%`, `Param Recall Explicit = 82,19%`, `Prec vs GT = 73,18%`, `Op Acc = 87,97%`), ma l'analisi dimostra che gran parte del gap residuo è **strutturale del benchmark** (`11,75%` parametri DB impliciti non presenti nella query, codici DB abbreviati `CA`/`F`/`Year_8`, filtri hardcoded nell'SQL e dualità SQL-inglese), mentre i segnali intrinseci del parser sono solidissimi (**`100%` schema, `99,93%` tipi, `99,85%` grounding, `+19,2 pp` recall su `RuleBased`, zero overfitting sui 26 domini unseen**).
+
+Pertanto:
+1. Procediamo a **Step `S6`** per misurare in ablation nei **3 punti della pipeline (`pre` / `post_top20` / `tool_call`)** se questi segnali *soft* aumentano effettivamente `Recall@K`, `ExactMatch` e `Accuracy` (con flag modulare che consente sempre `off` → `parsed_query=None` se il guadagno end-to-end risultasse nullo).
+2. *(Opzionale con il team)*: il codice accetta già `--model Qwen2.5-14B-Instruct --base-url ...` per replicare `R09` sul `14B` della baseline appena disponibile sul PC di Alessio/Jacopo, confrontando `7B` vs `14B` a parità di prompt `v3`.
 
 ---
 

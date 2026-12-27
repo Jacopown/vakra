@@ -742,7 +742,7 @@ class RuleBasedQueryParser(QueryParser):
 # S4: Versioned Prompts, LLMQueryParser & HybridQueryParser
 # ---------------------------------------------------------------------------
 
-DEFAULT_PROMPT_VERSION = "v1"
+DEFAULT_PROMPT_VERSION = "v3"
 
 _SYSTEM_PROMPT_V1 = """\
 You are a strict structured query parser for database API selection.
@@ -869,8 +869,290 @@ _FEW_SHOT_V1: List[Tuple[str, Dict[str, Any]]] = [
     ),
 ]
 
+_SYSTEM_PROMPT_V2 = """\
+You are a strict, high-precision structured query parser for database API selection.
+Given a natural-language question, output a JSON object matching the exact schema:
+{
+  "operation": "avg | count | sum | min | max | list | other",
+  "target_output": ["..."],
+  "params": [{"hint": "...", "value": ..., "type": "int | float | str | bool"}]
+}
+
+Rules for "operation" (pick the SINGLE primary operation requested by the main question):
+- "count": counting distinct records/entities (e.g. "How many users/papers/cars/eateries...?", "total number of players..."). If a query asks "How many X ..." with a nested superlative clause (e.g. "How many inspections did the business with the most violations have?"), the primary operation is STILL "count".
+- "sum": summing a numeric quantity/score/metric across records (e.g. "total units/goals/wins/losses/assists/points/minutes/sales/wheels", "How many goals/units/wins/wheels ...").
+- "avg": average or mean value.
+- "max": maximum value, highest/most/largest/oldest/longest/best item, top-N ranking, or comparing which of two items has more ("Which X has more Y, A or B?").
+- "min": minimum value, lowest/least/smallest/youngest/earliest/worst item, bottom-N ranking, or "top N least ...".
+- "list": retrieving ANY specific value, attribute, date, name, ID, yes/no fact ("Is X a Y?", "Is there any..."), or list of records without aggregation or extremum. Use "list" even when the answer is a single record or single value!
+- "other": ONLY for explicit percentages ("what percentage of..."), ratios/proportions between two counts, probabilities, arithmetic differences ("difference between A and B", "how much more"), or dual max+min questions. NEVER use "other" for ordinary lookup questions or when "percentage"/"ratio" is merely the name of a column/indicator being ranked (e.g. "lowest percentage of ..." -> "min", "highest proportion of ..." -> "max").
+
+Rules for "target_output":
+- List 1 to 3 concise noun phrases naming what the question asks to return (e.g. ["business name"], ["phone number", "address"]).
+
+Rules for "params":
+- Extract ONLY concrete filter values, entity names, named indicators/topics, categories, dates, numbers, codes, or explicit limits ("top 5" -> 5, "any three" -> 3) that actually appear in the question.
+- ALWAYS extract EVERY quoted literal ("..." or '...') and EVERY explicit numeric filter (including written numbers like "three" -> 3, "first" -> 1, and every year in a range).
+- Split comma-separated locations (e.g. street address + city, or city + state) into separate params.
+- For named statistical indicators or categories (e.g. "Net Migration", "Consumer Price Index", "organic coffee"), extract the clean indicator/category name as a "str" param.
+- NEVER put generic table/entity nouns, column/metric names, sort orders, or superlative words into "params" (FORBIDDEN as param values: "most", "highest", "lowest", "least", "asc", "desc", "downloads", "time played", "number of courses", or the requested target_output entity itself).
+- NEVER invent implicit database codes or defaults not written in the question. If there are no concrete filter values, return "params": [].
+- Types: integer literals -> JSON int ("int", except leading-zero codes as "str"); decimals -> JSON float ("float"); names/dates/codes/phrases -> JSON string ("str", strip outer quotes and trailing generic words like "award" when redundant; do NOT add SQL % wildcards); "bool" ONLY for explicit true/false literals.
+"""
+
+# 9 synthetic, domain-agnostic few-shot examples (zero overlap with dev / dev_ablation / holdout)
+_FEW_SHOT_V2: List[Tuple[str, Dict[str, Any]]] = [
+    (
+        "How many employees joined the Engineering department in 2019?",
+        {
+            "operation": "count",
+            "target_output": ["employees"],
+            "params": [
+                {"hint": "department", "value": "Engineering", "type": "str"},
+                {"hint": "year", "value": 2019, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "For the branch with the most complaints in 2021, how many audits did it have?",
+        {
+            "operation": "count",
+            "target_output": ["audits"],
+            "params": [
+                {"hint": "year", "value": 2021, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "How many total units of product 42 were sold in Boston?",
+        {
+            "operation": "sum",
+            "target_output": ["units"],
+            "params": [
+                {"hint": "product_id", "value": 42, "type": "int"},
+                {"hint": "city", "value": "Boston", "type": "str"},
+            ],
+        },
+    ),
+    (
+        "What is the average price of organic coffee rated above 4.5?",
+        {
+            "operation": "avg",
+            "target_output": ["price"],
+            "params": [
+                {"hint": "category", "value": "organic coffee", "type": "str"},
+                {"hint": "min_rating", "value": 4.5, "type": "float"},
+            ],
+        },
+    ),
+    (
+        "What are the tags of the top 5 least streamed acoustic playlists?",
+        {
+            "operation": "min",
+            "target_output": ["tags"],
+            "params": [
+                {"hint": "limit", "value": 5, "type": "int"},
+                {"hint": "genre", "value": "acoustic", "type": "str"},
+            ],
+        },
+    ),
+    (
+        "Is the manager of store no. 9 a full-time contractor?",
+        {
+            "operation": "list",
+            "target_output": ["contractor status"],
+            "params": [
+                {"hint": "store_id", "value": 9, "type": "int"},
+            ],
+        },
+    ),
+    (
+        'Among clinics located at 410 Oak Ave, Austin, list the ones that reviewed "Modern Optics" from 2015 to 2020.',
+        {
+            "operation": "list",
+            "target_output": ["clinics"],
+            "params": [
+                {"hint": "address", "value": "410 Oak Ave", "type": "str"},
+                {"hint": "city", "value": "Austin", "type": "str"},
+                {"hint": "title", "value": "Modern Optics", "type": "str"},
+                {"hint": "start_year", "value": 2015, "type": "int"},
+                {"hint": "end_year", "value": 2020, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "What was the Consumer Price Index in France in 2018?",
+        {
+            "operation": "list",
+            "target_output": ["Consumer Price Index"],
+            "params": [
+                {"hint": "indicator", "value": "Consumer Price Index", "type": "str"},
+                {"hint": "country", "value": "France", "type": "str"},
+                {"hint": "year", "value": 2018, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "What percentage of flights from Seattle to Denver were delayed on 2022-05-14?",
+        {
+            "operation": "other",
+            "target_output": ["percentage of flights"],
+            "params": [
+                {"hint": "origin_city", "value": "Seattle", "type": "str"},
+                {"hint": "destination_city", "value": "Denver", "type": "str"},
+                {"hint": "date", "value": "2022-05-14", "type": "str"},
+            ],
+        },
+    ),
+]
+
+_SYSTEM_PROMPT_V3 = """\
+You are a strict, high-precision structured query parser for database API selection.
+Given a natural-language question, output a JSON object matching the exact schema:
+{
+  "operation": "avg | count | sum | min | max | list | other",
+  "target_output": ["..."],
+  "params": [{"hint": "...", "value": ..., "type": "int | float | str | bool"}]
+}
+
+Rules for "operation" (choose the SINGLE primary operation of the question):
+- "count": counting distinct records/entities ("How many users/papers/cars/eateries...?", "total number of players..."). When "How many ..." contains a nested superlative clause ("How many inspections did the business with the most violations have?"), the primary operation is STILL "count".
+- "sum": summing a numeric metric/quantity ("total units/goals/wins/losses/assists/points/minutes/sales/wheels", "How many goals/units/wins/wheels...").
+- "avg": average or mean value.
+- "max": maximum value, top-N ranking, comparing which of two items has more, OR looking up any attribute (ID, name, birthday, hand, year) of the item with the highest/most/largest/heaviest/oldest/longest/best metric.
+- "min": minimum value, bottom-N ranking ("top N least ..."), OR looking up any attribute of the item with the lowest/least/smallest/youngest/earliest/worst metric.
+- "list": retrieving ANY specific value, attribute, date, name, ID, yes/no fact ("Is X a Y?", "Is there any..."), or list of records when there is NO aggregation and NO superlative extremum. Use "list" even for single-value lookups!
+- "other": ONLY for explicit percentages ("what percentage of..."), ratios/proportions between two counts, probabilities, arithmetic differences ("difference between A and B", "how much more"), or dual max+min queries. NEVER use "other" for ordinary lookup questions or when "percentage"/"ratio" is only part of a ranked metric name ("lowest percentage of ..." -> "min", "highest proportion of ..." -> "max").
+
+Rules for "target_output":
+- List 1 to 3 concise noun phrases naming what the question asks to return.
+
+Rules for "params":
+- Extract ONLY concrete filter values: proper names, quoted strings, categories, dates, codes, numbers, range endpoints ("from 2015 to 2020" -> 2015 and 2020), and explicit numeric limits/counts ("top 3" -> 3, "list 10" -> 10, "at least two" -> 2).
+- ALWAYS extract EVERY quoted literal ("..." or '...') and EVERY explicit number/year/count in the question.
+- Split comma-separated street address and city (or city and state) into separate params.
+- NEVER put generic table/entity nouns, roles, column/metric names, sort orders, or superlative phrases into "params" (e.g. do NOT extract "most", "highest", "downloads", "number of courses", "time played", or the subject entity being queried/counted).
+- NEVER invent implicit database codes or defaults not written in the question. If the question has NO concrete filter values, return "params": [].
+- Types: integer literals -> JSON int ("int", keep leading-zero codes as "str"); decimals -> JSON float ("float"); names/dates/codes/phrases -> JSON string ("str", strip outer quotes; do NOT add SQL % wildcards); "bool" ONLY for explicit true/false literals.
+"""
+
+# 9 synthetic, domain-agnostic few-shot examples combining best of v1 & v2 (zero overlap with dev / holdout)
+_FEW_SHOT_V3: List[Tuple[str, Dict[str, Any]]] = [
+    (
+        "How many employees joined the Engineering department in 2019?",
+        {
+            "operation": "count",
+            "target_output": ["employees"],
+            "params": [
+                {"hint": "department", "value": "Engineering", "type": "str"},
+                {"hint": "year", "value": 2019, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "For the branch with the most complaints in 2021, how many audits did it have?",
+        {
+            "operation": "count",
+            "target_output": ["audits"],
+            "params": [
+                {"hint": "year", "value": 2021, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "How many total units of product 42 were sold in Boston?",
+        {
+            "operation": "sum",
+            "target_output": ["units"],
+            "params": [
+                {"hint": "product_id", "value": 42, "type": "int"},
+                {"hint": "city", "value": "Boston", "type": "str"},
+            ],
+        },
+    ),
+    (
+        "What is the average price of organic coffee rated above 4.5?",
+        {
+            "operation": "avg",
+            "target_output": ["price"],
+            "params": [
+                {"hint": "category", "value": "organic coffee", "type": "str"},
+                {"hint": "min_rating", "value": 4.5, "type": "float"},
+            ],
+        },
+    ),
+    (
+        "In which city was the author who sold the most books in 2018 born?",
+        {
+            "operation": "max",
+            "target_output": ["city"],
+            "params": [
+                {"hint": "year", "value": 2018, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "List the top three cities with the highest rainfall in 2021.",
+        {
+            "operation": "max",
+            "target_output": ["cities"],
+            "params": [
+                {"hint": "limit", "value": 3, "type": "int"},
+                {"hint": "year", "value": 2021, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "Which warehouse has the lowest operating cost?",
+        {
+            "operation": "min",
+            "target_output": ["warehouse"],
+            "params": [],
+        },
+    ),
+    (
+        "Is the manager of store no. 9 a full-time contractor?",
+        {
+            "operation": "list",
+            "target_output": ["contractor status"],
+            "params": [
+                {"hint": "store_id", "value": 9, "type": "int"},
+            ],
+        },
+    ),
+    (
+        'Among clinics located at 410 Oak Ave, Austin, list 5 that reviewed "Modern Optics" from 2015 to 2020.',
+        {
+            "operation": "list",
+            "target_output": ["clinics"],
+            "params": [
+                {"hint": "address", "value": "410 Oak Ave", "type": "str"},
+                {"hint": "city", "value": "Austin", "type": "str"},
+                {"hint": "limit", "value": 5, "type": "int"},
+                {"hint": "title", "value": "Modern Optics", "type": "str"},
+                {"hint": "start_year", "value": 2015, "type": "int"},
+                {"hint": "end_year", "value": 2020, "type": "int"},
+            ],
+        },
+    ),
+    (
+        "What percentage of flights from Seattle to Denver were delayed on 2022-05-14?",
+        {
+            "operation": "other",
+            "target_output": ["percentage of flights"],
+            "params": [
+                {"hint": "origin_city", "value": "Seattle", "type": "str"},
+                {"hint": "destination_city", "value": "Denver", "type": "str"},
+                {"hint": "date", "value": "2022-05-14", "type": "str"},
+            ],
+        },
+    ),
+]
+
 PROMPT_REGISTRY: Dict[str, Tuple[str, List[Tuple[str, Dict[str, Any]]]]] = {
     "v1": (_SYSTEM_PROMPT_V1, _FEW_SHOT_V1),
+    "v2": (_SYSTEM_PROMPT_V2, _FEW_SHOT_V2),
+    "v3": (_SYSTEM_PROMPT_V3, _FEW_SHOT_V3),
 }
 
 
@@ -1019,6 +1301,19 @@ class LLMQueryParser(QueryParser):
         if not json_str:
             raise ValueError(f"No JSON object found in LLM output: {raw_text[:200]!r}")
         data = json.loads(json_str)
+        # Drop empty/whitespace-only string values emitted by the LLM (2/1546 edge cases)
+        if isinstance(data, dict) and isinstance(data.get("params"), list):
+            data["params"] = [
+                p
+                for p in data["params"]
+                if not (
+                    isinstance(p, dict)
+                    and (
+                        p.get("value") is None
+                        or (isinstance(p.get("value"), str) and not p["value"].strip())
+                    )
+                )
+            ]
         return ParsedQuery.validate_contract(data)
 
 
@@ -1120,20 +1415,64 @@ def is_value_grounded_in_query(value: ParamValue, query: str) -> bool:
     return False
 
 
-def postprocess_parsed_query(query: str, parsed: Dict[str, Any]) -> ParsedQuery:
-    """Apply S4 deterministic guardrails to a raw LLM ParsedQuery dict.
+_FORBIDDEN_PARAM_HINTS = {
+    "attribute",
+    "metric",
+    "statistic",
+    "sort_order",
+    "order",
+    "order_by",
+    "sorting",
+}
+
+_SUPERLATIVE_NOISE_VALUES = {
+    "most",
+    "highest",
+    "lowest",
+    "least",
+    "maximum",
+    "minimum",
+    "max",
+    "min",
+    "asc",
+    "desc",
+    "ascending",
+    "descending",
+    "largest",
+    "smallest",
+    "longest",
+    "shortest",
+    "oldest",
+    "youngest",
+    "best",
+    "worst",
+    "fastest",
+}
+
+
+def postprocess_parsed_query(
+    query: str,
+    parsed: Dict[str, Any],
+    *,
+    rescue_quoted: bool = True,
+) -> ParsedQuery:
+    """Apply S4/S5 deterministic guardrails to a raw LLM ParsedQuery dict.
 
     Guardrails:
     1. Value cleanup & deterministic type normalization (reusing S3's 99.91%
        tolerant ``infer_scalar_type_and_value`` while preserving dates/seasons).
-    2. Anti-hallucination grounding check: drop any param not grounded in ``query``
-       or duplicating an unquoted ``target_output`` noun phrase.
+    2. Anti-hallucination grounding check: drop any param not grounded in ``query``,
+       non-quoted superlative/sort/attribute noise params, or unquoted duplicates
+       of ``target_output`` (except explicit indicator/topic filters).
     3. Deduplication of duplicate extracted values (preserving distinct occurrences
        when the value appears multiple times in the query).
-    4. Conservative operation sanity normalization:
-       - explicit percentage/ratio/proportion -> ``"other"``;
+    4. High-precision rescue of explicitly quoted literals (``"..."`` / ``'...'``)
+       missed by the LLM.
+    5. Conservative operation sanity normalization:
+       - explicit target percentage/ratio/proportion (excluding ranked metric
+         names like "highest proportion" or "turnover ratio") -> ``"other"``;
        - if LLM outputs ``"other"`` on a query with no percentage/ratio/difference
-         wording and unambiguous ``avg`` or ``count`` rule match, normalize.
+         wording, normalize using ``detect_operation_rules`` for clear ``count``/``avg``.
     """
     operation: OperationType = parsed["operation"]
     target_output: List[str] = list(parsed.get("target_output", []))
@@ -1142,18 +1481,25 @@ def postprocess_parsed_query(query: str, parsed: Dict[str, Any]) -> ParsedQuery:
     q_low = " ".join(query.lower().split())
     target_low_set = {t.strip().lower() for t in target_output if t.strip()}
 
-    # Collect quoted strings in query so we never drop an explicitly quoted param
-    quoted_low = {
-        m.group(1).strip().lower() for m in _DOUBLE_QUOTED_RE.finditer(query)
-    } | {
-        m.group(1).strip().lower() for m in _SINGLE_QUOTED_RE.finditer(query)
-    }
+    # Collect quoted strings in query so we never drop (and can rescue) explicitly quoted literals
+    quoted_literals: List[Tuple[int, str]] = []
+    for m in _DOUBLE_QUOTED_RE.finditer(query):
+        val_q = m.group(1).strip()
+        if val_q:
+            quoted_literals.append((m.start(), val_q))
+    for m in _SINGLE_QUOTED_RE.finditer(query):
+        val_q = m.group(1).strip()
+        if val_q:
+            quoted_literals.append((m.start(), val_q))
+    quoted_literals.sort(key=lambda x: x[0])
+    quoted_low = {v.lower() for _, v in quoted_literals}
 
     cleaned_params: List[ParsedParam] = []
     seen_vals: Dict[str, int] = {}
 
     for pp in raw_params:
         hint = " ".join(str(pp.get("hint", "")).strip().split()) or "value"
+        hint_low = hint.lower()
         raw_val = pp.get("value")
         orig_type = pp.get("type", "str")
 
@@ -1189,45 +1535,81 @@ def postprocess_parsed_query(query: str, parsed: Dict[str, Any]) -> ParsedQuery:
         if not is_value_grounded_in_query(norm_val, query):
             continue
 
-        # Drop unquoted generic noun that exactly duplicates target_output
+        val_low = str(norm_val).lower()
+        is_quoted = val_low in quoted_low
+
+        # Drop unquoted meta/sort/superlative noise params (S5 error analysis)
+        if not is_quoted and norm_type == "str":
+            if hint_low in _FORBIDDEN_PARAM_HINTS:
+                continue
+            if val_low in _SUPERLATIVE_NOISE_VALUES:
+                continue
+            if re.match(r"^(?:most|highest|lowest|least|largest|smallest)\s+\w+", val_low):
+                continue
+
+        # Drop unquoted generic noun that duplicates target_output (keep named indicators!)
         if (
             norm_type == "str"
             and isinstance(norm_val, str)
-            and norm_val.lower() in target_low_set
-            and norm_val.lower() not in quoted_low
+            and val_low in target_low_set
+            and not is_quoted
+            and hint_low not in {"indicator", "indicator_name", "series", "topic"}
         ):
             continue
 
         # Deduplicate repeated identical values (allow duplicate only if appears >=2x in query)
-        val_key = f"{norm_type}:{str(norm_val).lower()}"
+        val_key = f"{norm_type}:{val_low}"
         count_seen = seen_vals.get(val_key, 0)
         if count_seen > 0:
-            occ = q_low.count(str(norm_val).lower())
+            occ = q_low.count(val_low)
             if occ < count_seen + 1:
                 continue
         seen_vals[val_key] = count_seen + 1
 
         cleaned_params.append(ParsedParam(hint=hint, value=norm_val, type=norm_type))
 
-    # Operation sanity guardrails (strictly conservative — high precision only!)
-    has_pct_or_ratio = bool(
+    # High-precision rescue of explicitly quoted literals completely missed by the LLM
+    if rescue_quoted and quoted_literals:
+        extracted_low_strs = [str(p.value).lower() for p in cleaned_params]
+        for q_pos, q_lit in quoted_literals:
+            q_lit_low = q_lit.lower()
+            # Skip if already extracted (exact or substring/numeric match)
+            already = any(
+                q_lit_low == ev or q_lit_low in ev or ev in q_lit_low
+                for ev in extracted_low_strs
+                if ev
+            )
+            if already:
+                continue
+            r_val, r_type = infer_scalar_type_and_value(q_lit)
+            r_hint = _infer_hint_from_context(
+                query, q_pos, q_pos + len(q_lit) + 2, r_val, r_type
+            )
+            cleaned_params.append(ParsedParam(hint=r_hint, value=r_val, type=r_type))
+            extracted_low_strs.append(str(r_val).lower())
+
+    # Operation sanity guardrails (strictly conservative — avoids metric-name false triggers!)
+    is_target_pct_or_ratio = bool(
         re.search(
-            r"\b(percentage|proportion|ratio|fraction)\b"
-            r"|\b(what|how\s+many)\s+percent\b"
-            r"|\bpercent\s+(more|less|of)\b"
+            r"\b(?:what|calculate|find|give|state|show)\s+(?:is\s+)?(?:the\s+)?(?:percentage|proportion|ratio|fraction)\b"
+            r"|\b(?:what|how\s+many)\s+percent\b"
+            r"|\bpercent\s+(?:more|less)\b"
             r"|\bin\s+percentage\b",
             q_low,
         )
     )
-    if has_pct_or_ratio and operation != "other":
-        # Avoid overriding "lowest percentage use of English" (min/max of a percentage column)
-        if not re.search(r"\b(highest|lowest|most|least|maximum|minimum|max|min)\s+percentage\b", q_low):
+    if is_target_pct_or_ratio and operation != "other":
+        if not re.search(
+            r"\b(highest|lowest|most|least|maximum|minimum|max|min)\s+(?:percentage|proportion|ratio)\b",
+            q_low,
+        ):
             operation = "other"
-    elif operation == "other" and not has_pct_or_ratio and not re.search(
-        r"\b(difference|probability|possibility)\b", q_low
+    elif operation == "other" and not is_target_pct_or_ratio and not re.search(
+        r"\b(percentage|proportion|ratio|fraction|difference|probability|possibility|percent)\b",
+        q_low,
     ):
         rule_op = detect_operation_rules(query)
-        if rule_op in {"count", "avg"}:
+        if rule_op in {"count", "avg", "list"}:
             operation = rule_op
 
     return ParsedQuery(

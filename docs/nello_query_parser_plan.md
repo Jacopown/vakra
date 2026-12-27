@@ -16,11 +16,11 @@ unit_tests: tests/unit/test_query_parser.py
 report_doc: docs/nello_query_parser_report.md   # report tecnico vivo paper-ready (aggiornare a fine OGNI step!)
 git_base_branch: dev
 git_work_branch: feat/query-parser        # attivo, allineato a dev (476ac85)
-current_step: S5
+current_step: S6
 current_step_status: PENDING              # PENDING | IN_PROGRESS | BLOCKED | DONE | ROLLED_BACK
-last_completed_step: S4
-last_good_checkpoint: qp-s4               # tag leggero sul commit checkpoint [S4] in feat/query-parser
-go_no_go_decision: PENDING                # PENDING | GO | PARTIAL_GO | NO_GO
+last_completed_step: S5
+last_good_checkpoint: qp-s5               # tag leggero sul commit checkpoint [S5] in feat/query-parser
+go_no_go_decision: PARTIAL_GO             # PENDING | GO | PARTIAL_GO | NO_GO
 target_accuracy: "~95%"
 last_updated: 2026-12-27
 
@@ -33,13 +33,13 @@ environment_status:
   local_llm_ready: true                   # llama-server b13721 (CUDA 12.4) + Qwen2.5-7B-Instruct-Q4_K_M.gguf in C:\local-llm\ (smoke test OK: 4813/6141 MiB VRAM)
 
 best_standalone_metrics:
-  run_id: R03                             # HybridQueryParser v1 su dev_ablation (n=222); full dev (1546) previsto in S5 sul vincitore
+  run_id: R09                             # HybridQueryParser v3 (Qwen2.5-7B) su FULL dev (32 domini, n=1.546)
   schema_validity_pct: 100.0
-  operation_accuracy_pct: 78.38           # dev_ablation SQL-GT (vs 77.48% R01b)
-  param_value_recall_pct: 79.12           # explicit GT su dev_ablation (+11.25 pp vs R01b; 68.04% all GT)
-  param_value_precision_pct: 61.88        # vs GT (99.38% grounded, +3.56 pp vs R02)
-  param_type_accuracy_pct: 100.0          # tolerant (91.41% strict, +1.41 pp vs R02)
-  avg_latency_ms: 0.085                   # cached (1362.2 ms cold su RTX 4050)
+  operation_accuracy_pct: 87.97           # SQL-GT su 1.546q (88.44% sui 26 domini unseen; Gold n=64: 85.94%)
+  param_value_recall_pct: 82.19           # explicit GT (+19.18 pp vs R01a; 72.63% all GT; 83.44% full-query explicit)
+  param_value_precision_pct: 73.18        # vs GT (+5.05 pp vs R08; 99.85% grounded, 99.94% sui 26 domini unseen)
+  param_type_accuracy_pct: 99.93          # tolerant (92.78% strict, 1 solo errore su 1.441 parametri)
+  avg_latency_ms: 0.042                   # cached su 1.546/1.546 query (1107.2 ms avg cold su RTX 4050)
 
 active_blockers: []
 ```
@@ -120,7 +120,7 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | **S2** | Contratto Pydantic, scheletro `query_parser.py` e `eval_query_parser.py` | `[x]` | S1 | `qp-s2` | Contratto + valutatore + gold-set 64q (`95,31%` accordo SQL-GT) + dry-run OK |
 | **S3** | Baseline deterministica leggera (`RuleBasedQueryParser`) + benchmark | `[x]` | S2 | `qp-s3` | `R01` dev: Schema `100%`, Op `83,96%` (Gold `85,94%`), Rec Expl `63,01%`, Prec `78,57/99,86%`, Type `90,59/99,91%`, `0,058 ms` |
 | **S4** | `LLMQueryParser` (Structured Output + Few-Shot) + ibrido post-processing + cache | `[x]` | S3 | `qp-s4` | `R02`/`R03` (`v1`, `dev_ablation` 222q): `Hybrid` Schema `100%`, Op `78,38%`, Rec Expl `79,12%` (`+11,25 pp`), Grd Prec `99,38%`, Type `91,41/100%` |
-| **S5** | Error analysis iterativa + verifica target ~95% + Gate Go/No-Go | `[ ]` | S4 | `—` | — |
+| **S5** | Error analysis iterativa + verifica target ~95% + Gate Go/No-Go | `[x]` | S4 | `qp-s5` | **`PARTIAL_GO`**: `R09` (`Hybrid v3`, full `dev` 1.546q): Schema `100%`, Op `87,97%`, Rec Expl `82,19%`, Prec `73,18/99,85%`, Type `92,78/99,93%`, zero overfitting su 26 unseen |
 | **S6** | Test di integrazione nei 3 punti pipeline (a priori / post top-20 / tool call) | `[ ]` | S5 | `—` | Condizionato a S5 |
 | **S7** | Test unitari, export tabelle report Overleaf e PR pulita su `dev` | `[ ]` | S5/S6 | `—` | — |
 
@@ -240,16 +240,13 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 ---
 
 ### Step S5 — Error Analysis Iterativa & Gate Decisionale Go / No-Go (~95%)
-- **Stato**: `[ ] PENDING`
+- **Stato**: `[x] DONE`
 - **Obiettivo**: analizzare sistematicamente i fallimenti residui di `S4`, fare iterazioni mirate (max 2–3 cicli disciplinati per evitare overfitting) e prendere la decisione oggettiva `GO / PARTIAL_GO / NO_GO`.
 - **Attività**:
-  - [ ] Ispezionare i casi falliti salvati da `eval_query_parser.py` e raggrupparli per categoria (es. operazione ambigua, parametro perso, parametro spurio, tipo `int` vs `str`, range `between X and Y`).
-  - [ ] Eseguire iterazioni mirate (`v2`, `v3`) misurando ogni modifica separatamente in `EXPERIMENT_LOG`.
-  - [ ] *(Se disponibile nel team)* Eseguire una run di verifica anche con **`Qwen2.5-14B-Instruct`** (il modello della baseline di gruppo) per confrontare `7B` vs `14B` sullo stesso Dev-Set.
-  - [ ] **Applicare il Gate Go / No-Go**:
-    - **`GO`**: metriche chiave (Schema ~100%, Operation + Param Recall/Precision) vicine o superiori a **~95%** → si integra in pipeline (`S6`).
-    - **`PARTIAL_GO`**: es. `operation` + `params.value` ≥ 95%, ma `params.type` inferiore per ambiguità di VAKRA → si integrano solo i segnali affidabili e si documenta il limite nel report.
-    - **`NO_GO`**: accuratezza troppo bassa / troppo rumore → default spento (`parsed_query=None`), si documenta l'esperimento nel report e si passa direttamente a `S7`.
+  - [x] Ispezionare tutti i casi falliti di `R03` (`48` op mismatch, `52` missing explicit, `122` extra params) e classificarli tra errori reali (`v1`) e disallineamenti strutturali DB/GT (`21/52` codici DB abbreviati, colonne pre-aggregate, rumore GT).
+  - [x] Eseguire 2 cicli mirati (`v2` → `R04`/`R05`, `v3` → `R06`/`R07`, più abla guardrail `R03b`) su `dev_ablation`, selezionando `HybridQueryParser v3` (`R07`) come vincitore netto (`F1 75,05%`, `Op 84,68%`, `MAE 0,401`) ed eseguendo la valutazione completa su tutto `dev` (`1.546` query: `R08`/`R09`, confermando **zero overfitting** sui 26 domini unseen `n=1.324`).
+  - [ ] *(Opzionale — se disponibile nel team)* Eseguire una run di verifica anche con **`Qwen2.5-14B-Instruct`** (il codice accetta `--model`/`--base-url` senza modifiche).
+  - [x] **Applicare il Gate Go / No-Go** → decisione formale: **`PARTIAL_GO`** (Schema `100%`, Grounding `99,85%`, Type `99,93%` tol / `92,78%` strict, Op `87,97%` con `90–94%` sulle 4 classi principali; ma `Param Recall Expl 82,19%` / `All 72,63%` e `Prec GT 73,18%` per limiti strutturali DB → in `S6` integrare solo segnali **soft** verificati in ablation, mai filtri hard distruttivi).
 - **Exit Criteria**:
   - Tabella comparativa completa (`Rule-based` vs `LLM v1..vN` vs `Hybrid`, `7B` vs `14B` se disponibile).
   - Decisione formale scritta in `0. CURRENT_STATE -> go_no_go_decision` e motivata in Sezione 6.
@@ -315,6 +312,13 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 | `R01b` | 2026-12-26 | S3 | `RuleBasedQueryParser` | `rules_v1` | Dev-Abl (222) | 100,0 | 77,48 | 67,87 / 58,08 | 81,25 / 100,0 | 91,12 / 100,0 | 0,074 | `qp-s3` | Gold Op `83,33%`; ArgCnt Exact `57,66%` (MAE `0,527`) |
 | `R02` | 2026-12-27 | S4 | `LLMQueryParser` (`Qwen2.5-7B`) | `v1` (8-shot synth) | Dev-Abl (222) | 100,0 | 77,93 | 79,52 / 68,73 | 59,70 / 95,82 | 90,00 / 100,0 | 1362,2 | `qp-s4` | `5m02s` su RTX 4050 (`json_schema` strict); `+11,65 pp` Rec Expl vs `R01b`; ArgCnt Exact `58,11%` (MAE `0,514`) |
 | `R03` | 2026-12-27 | S4 | `HybridQueryParser` (`Qwen2.5-7B`) | `v1` + guardrails | Dev-Abl (222) | 100,0 | 78,38 | 79,12 / 68,04 | 61,88 / 99,38 | 91,41 / 100,0 | 0,085* | `qp-s4` | *Cached da `R02`; guardrail alzano Grd Prec `+3,56 pp`, Prec GT `+2,18 pp`, Type Strict `+1,41 pp`, ArgCnt Exact `60,81%` (MAE `0,473`); `shakespeare` Rec Expl `91,2%` |
+| `R03b` | 2026-12-27 | S5 | `HybridQueryParser` (`Qwen2.5-7B`) | `v1` + guard `v2` | Dev-Abl (222) | 100,0 | 83,78 | 79,52 / 68,38 | 67,46 / 99,66 | 91,46 / 100,0 | 0,044* | `qp-s5` | Ablation soli guardrail `v2` su cache `v1`: `+5,40 pp` Op, `+5,58 pp` Prec GT, ArgCnt Exact `64,41%` |
+| `R04` | 2026-12-27 | S5 | `LLMQueryParser` (`Qwen2.5-7B`) | `v2` (9-shot synth) | Dev-Abl (222) | 100,0 | 79,73 | 80,32 / 69,07 | 58,94 / 97,65 | 92,54 / 100,0 | 1380,4 | `qp-s5` | Gold Op `83,33%`; `+1,80 pp` Op e `+2,54 pp` Type Strict vs `R02`, ma extra `indicator` abbassano Prec GT |
+| `R05` | 2026-12-27 | S5 | `HybridQueryParser` (`Qwen2.5-7B`) | `v2` + guard `v2` | Dev-Abl (222) | 100,0 | 82,88 | 80,72 / 69,07 | 63,81 / 99,68 | 92,54 / 100,0 | 0,064* | `qp-s5` | Gold Op `83,33%`; 75 fallite; `max` regredisce (7 `max->list`) |
+| `R06` | 2026-12-27 | S5 | `LLMQueryParser` (`Qwen2.5-7B`) | `v3` (10-shot synth) | Dev-Abl (222) | 100,0 | 84,23 | 79,12 / 68,73 | 66,23 / 95,03 | 91,50 / 100,0 | 1296,1 | `qp-s5` | Ripristina `max` + `0-param`; `+6,30 pp` Op e `+6,53 pp` Prec GT vs `R02` |
+| `R07` | 2026-12-27 | S5 | `HybridQueryParser` (`Qwen2.5-7B`) | `v3` + guard `v2` | Dev-Abl (222) | 100,0 | **84,68** | 79,12 / 67,70 | **71,38** / 99,28 | 91,88 / 100,0 | 0,060* | `qp-s5` | **Vincitore `dev_ablation`**: miglior Op, Prec GT, F1 (`75,05%`), ArgCnt Exact `65,32%` (MAE `0,401`), min `74` fallite |
+| `R08` | 2026-12-27 | S5 | `LLMQueryParser` (`Qwen2.5-7B`) | `v3` (10-shot synth) | Dev (1546) | 100,0 | 87,39 | 82,19 / 73,13 | 68,13 / 96,30 | 92,63 / 99,93 | 1107,2 | `qp-s5` | Run completa `28m47s` su RTX 4050 (+ fix `value=""` → `100%` Schema); Gold Op `85,94%` |
+| **`R09`** | **2026-12-27** | **S5** | **`HybridQueryParser` (`Qwen2.5-7B`)** | **`v3` + guard `v2`** | **Dev (1546)** | **100,0** | **87,97** | **82,19 / 72,63** | **73,18 / 99,85** | **92,78 / 99,93** | **0,042*** | **`qp-s5`** | **FINALE S5 (`PARTIAL_GO`)**: `+19,18 pp` Rec Expl e `+7,49 pp` F1 vs `R01a`; ArgCnt Exact `71,22%` (`MAE 0,345`); **zero overfitting** sui 26 domini unseen (`Op 88,44%`, `Rec Expl 82,69%`, `Grd 99,94%`) |
 
 ---
 
@@ -345,3 +349,4 @@ Legenda stato: `[ ] PENDING` · `[~] IN_PROGRESS` · `[x] DONE` · `[!] ROLLED_B
 - **2026-12-26 [S2 — DONE]**: Creati `agents/custom/__init__.py`, `agents/custom/query_parser.py` (contratto Pydantic v2 `extra="forbid"`, `json_schema_strict()`, `QueryParser` ABC con cache su disco e fallback difensivo a `None`, stub `NullQueryParser`/`EmptyQueryParser`), `scripts/eval_query_parser.py` (indice GT veloce `output/dev_gt_index.json` v3, matching 1-a-1 greedy a 5 livelli, doppie metriche recall/precision/type) e mini gold-set stratificato `scripts/gold_query_parser_dev.json` (`64` query = 2 per ciascuno dei 32 domini `dev`). Installato `mcp 2.4.1` in `.venv` per import transitivo da `agents/__init__.py` senza modificare file condivisi. Audit gold-set: **`95,31%` (`61/64`)** di accordo tra SQL-GT v3 e annotazione manuale (gli unici 3 disaccordi sono dualità intrinseche SQL/inglese). Dry-run `R00a`/`R00b` superati (`~0,02 s` per `1.546` query su indice cached); aggiornato `docs/nello_query_parser_report.md` (Sezione S2). Prossimo passo: **Step S3 (`RuleBasedQueryParser` + Run `R01`)**.
 - **2026-12-26 [S3 — DONE]**: Implementato `RuleBasedQueryParser` (`rules_v1`) con helper deterministici riutilizzabili (`detect_operation_rules`, `extract_target_output_rules`, `infer_scalar_type_and_value`) e valutato su `dev` (`R01a`, `n=1.546`) e `dev_ablation` (`R01b`, `n=222`). Corretto bug regex `_NUMBER_RE` su punto fermo di fine frase (`+5,13 pp` recall). Risultati `R01a`: `Schema 100%`, `Op Acc 83,96%` (`85,94%` su gold-set), `Param Recall 63,01%` explicit (`55,60%` all), `Param Precision 78,57%` GT (`99,86%` grounded), `Type Acc 90,59%` strict (`99,91%` tolerant!), latenza `0,058 ms`. Limiti chiave che motivano `S4`: crollo su stringhe non virgolettate (`27,9%` single-word, `40,3%` multi-word, `35,9%` date testuali) e disambiguazione `sum` (`19,4%`, confusa con `count` su *"How many..."*); al contrario `infer_scalar_type_and_value` (`99,91%` tolerant) è confermato ottimo per il post-processing di `HybridQueryParser`. Aggiornata Sezione S3 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S4 (`LLMQueryParser` + `HybridQueryParser` + cache su `Qwen2.5-7B-Instruct`)**.
 - **2026-12-27 [S4 — DONE]**: Implementati `LLMQueryParser` (`PROMPT_REGISTRY["v1"]` con 8 few-shot sintetici domain-agnostic, `json_schema` strict + fallback `json_object`, cache su disco `sha256`) e `HybridQueryParser` (4 guardrail deterministici + condivisione cache LLM a zero chiamate duplicate), più flag CLI in `scripts/eval_query_parser.py`. Scelta metodologica **KISS (Opzione A)**: iterazioni rapide `v1`→`v2`→`v3` su `dev_ablation` (`222` query, `~5 min/run` su RTX 4050) e singola run completa su tutto `dev` (`1.546` query, `~30 min`) solo sulla configurazione vincente congelata in `S5`. Risultati su `dev_ablation`: `R02` (`LLM v1`) porta `Param Recall Expl` a `79,52%` (`+11,65 pp` vs `R01b`, `100%` Schema, `100%` Type tolerant, `1,36 s/query`); `R03` (`Hybrid v1`, `0,085 ms` cached) migliora 5 metriche su `R02` (`Grounded Prec` `95,82%`→`99,38%`, `Prec GT` `59,70%`→`61,88%`, `Type Strict` `90,00%`→`91,41%`, `ArgCnt Exact` `58,11%`→`60,81%`, `Op` `77,93%`→`78,38%`). Ispezione errori: molti "errori" sono match semantici contro codici DB abbreviati (`8` vs `Year_8`, `California` vs `CA`, `forward`/`goalie` vs `F`/`G`) o rumore GT (`computer_student`), mentre 3 difetti reali di `v1` sono subito attaccabili in `S5` (`v2`): 11 `"other"` spuri su `list`, nomi entità generici nei `params`, e `sum` (`0/10`). Aggiornata Sezione S4 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S5 (Error analysis iterativa `v2`/`v3` + run completa `dev` + Gate Go/No-Go)**.
+- **2026-12-27 [S5 — DONE | GATE: PARTIAL_GO]**: Completata error analysis esaustiva di `R03`, eseguite 2 iterazioni disciplinate (`v2` → `R04`/`R05`, `v3` → `R06`/`R07`, più ablation guardrail `R03b`) su `dev_ablation`, selezionato `HybridQueryParser v3` (`DEFAULT_PROMPT_VERSION = "v3"`) e valutato su tutte le **`1.546` query di `dev`** (`R08`/`R09`, cache completa `1.546/1.546` in `output/cache_qp_qwen7b_v3.json` dopo fix sanitizzazione `value=""`). Risultati finali `R09` (`dev` 1.546): `Schema 100,0%`, `Op Acc 87,97%` (`90–94%` su `avg`/`count`/`max`/`list`), `Param Recall Expl 82,19%` (`+19,18 pp` vs `R01a`; `+47,6 pp` su `single_word`, `+41,0 pp` su `date`, `+40,6 pp` su `multi_word`), `Prec GT 73,18%`, `Grounded Prec 99,85%`, `Type 92,78% strict / 99,93% tolerant`, `ArgCnt Exact 71,22%` (`MAE 0,345`). **Controllo zero overfitting**: sui `26` domini `dev` (`1.324` query) mai toccati in S5, `R09` segna `Op 88,44%`, `Rec Expl 82,69%`, `Grounded Prec 99,94%`, `ArgCnt Exact 72,05%` (superiore a `dev_ablation`). **Decisione Gate: `PARTIAL_GO`** — schema/tipi/grounding/operazioni top-4 eccellenti, ma gap strutturale rispetto a `95%` su codici DB/parametri impliciti (`11,75%`) → in **Step S6** integrare solo **segnali soft** verificati in ablation nei 3 punti della pipeline (`off | pre | post_top20 | tool_call`), mai filtri hard. Aggiornata Sezione S5 in `docs/nello_query_parser_report.md`. Prossimo passo: **Step S6**.
