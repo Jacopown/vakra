@@ -12,6 +12,50 @@ Migliorare la qualità del **tool retrieval** sulla Task 2 (`capability_2_dashbo
 
 ---
 
+## 1.1 Architettura del Sistema: dall'Input all'Output dei Risultati
+
+![Architettura VAKRA Task 2 — Flusso Input → Agente → Output](docs/task2_architecture.svg)
+
+*(Lo schema grafico vettoriale è salvato in `docs/task2_architecture.svg` — puoi aprirlo direttamente in VS Code, nel browser o inserirlo nelle slide. Qui sotto la stessa vista in formato Mermaid per GitHub.)*
+
+```mermaid
+flowchart TD
+    IN1["INPUT 1: Domanda utente\n(data/train/.../shakespeare.json)\n'How many scenes are in Act 5 of work ID 9?'"] --> M1
+    IN1 --> M2
+    IN2["INPUT 2: Catalogo 94 API MCP\n(Docker: capability_2_dashboard_apis)\nname, description, input_schema"] --> M2
+
+    subgraph AGENT["AGENTE AI — agents/agent_interface.py (LangGraph / Pipeline Modulare)"]
+        direction TB
+        M1["1. NELLO — agents/custom/query_parser.py\nJSON strutturato: operation=count, params=[act, work_id]"]
+        M2["2. RICCARDO (TU) — agents/custom/scorers.py\nTesto arricchito + Score Embedding & BM25 in [0, 1]"]
+        M3["3. MATILDE — agents/custom/hybrid_shortlister.py\nScore composito + Penalità parametri + Adaptive Top-K (94 → Top-K)"]
+        LLM["4. LLM — agents/llm.py (Qwen2.5-14B / OpenAI)\nRiceve SOLO le Top-K API e sceglie get_scene_count(work_id=9, act=5)"]
+        M4["5. JACOPO — agents/custom/tool_executor.py\nValida args_schema → chiama Docker → retry + anti-loop"]
+        M5["6. ALESSIO — agents/custom/output_formatter.py\nOutput diretto pulito ('3') senza allucinazioni LLM"]
+
+        M1 --> M3
+        M2 --> M3
+        M3 --> LLM
+        LLM <--> M4
+        M4 --> M5
+    end
+
+    M5 --> OUT["OUTPUT JSON\noutput/<run>/shakespeare.json\n(validato da validate_output.py)"]
+    OUT --> EVAL["VALUTAZIONE — evaluator/evaluator.py\nLive Replay Docker + ExactMatch + GroundednessJudge → Score Finale"]
+```
+
+### Dove sono i pezzi fisici nel repository
+- **Il "motore" che lancia tutto**: `benchmark_runner.py` (nella root). Apre la connessione al container Docker, carica le domande del dominio, istanzia l'agente e salva le risposte finali in `output/`.
+- **L'agente vero e proprio**: sta in **`agents/agent_interface.py`** (classe `LangGraphReActAgent`, basata su LangGraph). È lui che orchestra il ciclo:
+  1. riceve la lista completa dei tool dal container Docker (convertiti in `StructuredTool` da `agents/mcp_tool_wrapper.py`);
+  2. chiama lo **shortlister** (`agents/components/tool_shortlister.py` nella baseline, sostituito da **Riccardo + Matilde + Nello** nella versione custom) per ridurre le 45–283 API alle sole top-K più rilevanti;
+  3. passa la domanda e quelle sole top-K API al modello linguistico (**`agents/llm.py`**, es. `Qwen2.5-14B-Instruct` o OpenAI), che decide quale funzione chiamare e con quali argomenti;
+  4. esegue la funzione nel container Docker (**Jacopo** valida i parametri e gestisce errori/retry) e costruisce la risposta finale (**Alessio** evita che l'LLM inventi dettagli non presenti nell'output del tool).
+- **Il giudice che dà i voti**: `evaluator/evaluator.py` legge il JSON salvato dal runner, **riesegue dal vivo** le API contro Docker e controlla se i dati coincidono (`ExactMatch` / `CorrectnessJudge`) e se la risposta è fedele ai dati (`GroundednessJudge`).
+- **Perché tu testi senza LLM**: il tuo modulo (`agents/custom/scorers.py`) opera **prima** che l'LLM venga chiamato (al passo 2). Per sapere se funziona bene ti basta misurare con `scripts/eval_tool_recall.py` quante volte l'API corretta entra nei top-K (`Recall@K`), senza sprecare tempo né chiamate LLM.
+
+---
+
 ## 2. Contesto, Split Anti-Leakage e Baseline
 
 ### Split ufficiale dei dati (`configs/splits.json`)
@@ -103,20 +147,62 @@ Implementare due scorer concreti:
 
 ---
 
-## 5. Stato di avanzamento e Checklist
+## 5. Risultati Sperimentali (`dev_ablation` e `dev`)
 
-### Completato (Fase 1 — Setup e Baseline)
+Report salvati in `output/` sugli split ufficiali di `configs/splits.json` (senza mai toccare `holdout`).
+
+### 5.1 Confronto Overall su `dev_ablation` (6 domini, 222 query)
+
+| Scorer | Modello | Recall@5 | Recall@10 | Recall@20 | Recall@30 | Recall@50 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** (`name: desc`) | `all-MiniLM-L6-v2` | 62,61% (`139/222`) | 74,77% (`166/222`) | 85,59% (`190/222`) | 90,54% (`201/222`) | **96,85%** (`215/222`) |
+| **Embedding arricchito** | `all-MiniLM-L6-v2` | 64,86% (`144/222`) | 75,23% (`167/222`) | 85,59% (`190/222`) | 91,44% (`203/222`) | 95,95% (`213/222`) |
+| **Embedding arricchito** | **`BAAI/bge-small-en-v1.5`** | **67,57%** (`150/222`, **+4,96%**) | **78,83%** (`175/222`, **+4,05%**) | **86,94%** (`193/222`, **+1,35%**) | **91,89%** (`204/222`, **+1,35%**) | 95,95% (`213/222`) |
+| **BM25 arricchito** | `BM25Okapi` | 60,36% (`134/222`) | 73,42% (`163/222`) | 83,78% (`186/222`) | 87,39% (`194/222`) | **96,85%** (`215/222`) |
+
+### 5.2 Confronto per Dominio su `dev_ablation` (`R@5 / R@10 / R@20`)
+
+| Dominio (# API, # query) | Baseline (`MiniLM`) | Emb arricchito (`MiniLM`) | Emb arricchito (`bge-small`) | BM25 arricchito | Osservazione chiave |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`music_tracker`** (45, n=19) | 47,4% / 57,9% / 63,2% | 42,1% / 52,6% / 63,2% | 47,4% / 57,9% / 63,2% | 42,1% / **63,2%** / **84,2%** | BM25 **+21,0%** su R@20 |
+| **`computer_student`** (66, n=28) | 46,4% / 60,7% / 78,6% | 57,1% / 60,7% / 78,6% | **60,7%** / **78,6%** / 82,1% | 57,1% / 71,4% / **89,3%** | `bge-small` **+17,9%** R@10; BM25 **+10,7%** R@20 |
+| **`world_dev_ind`** (147, n=27) | 55,6% / 66,7% / 85,2% | 63,0% / 81,5% / 85,2% | **81,5%** / **85,2%** / **88,9%** | 74,1% / 81,5% / 81,5% | `bge-small` **+25,9%** su R@5 e **+18,5%** R@10 |
+| **`hockey`** (206, n=90) | 70,0% / 83,3% / 90,0% | **74,4%** / **84,4%** / **90,0%** | 68,9% / 78,9% / 87,8% | 63,3% / 75,6% / 81,1% | Emb arricchito `MiniLM` **+4,4%** su R@5 |
+| **`food_inspection`** (82, n=23) | **87,0%** / **95,7%** / 95,7% | 82,6% / 87,0% / **100,0%** | **87,0%** / 91,3% / **100,0%** | 60,9% / 73,9% / 95,7% | Emb arricchito raggiunge **100%** su R@20 |
+| **`shakespeare`** (94, n=35) | 54,3% / 65,7% / 85,7% | 48,6% / 62,9% / 82,9% | **57,1%** / **77,1%** / **91,4%** | 54,3% / 68,6% / 80,0% | `bge-small` **+11,4%** R@10 e **+5,7%** R@20 |
+
+### 5.3 Confronto Overall su tutto `dev` (32 domini, 1.546 query)
+
+| Scorer | Modello | Recall@5 | Recall@10 | Recall@20 | Recall@30 | Recall@50 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** (`name: desc`) | `all-MiniLM-L6-v2` | 75,81% (`1172/1546`) | **86,03%** (`1330/1546`) | 92,63% (`1432/1546`) | 95,08% (`1470/1546`) | 97,54% (`1508/1546`) |
+| **Embedding arricchito** | `all-MiniLM-L6-v2` | **75,87%** (`1173/1546`) | 85,90% (`1328/1546`) | **92,69%** (`1433/1546`) | 95,41% (`1475/1546`) | 97,22% (`1503/1546`) |
+| **Embedding arricchito** | `BAAI/bge-small-en-v1.5` | 74,51% (`1152/1546`) | 85,64% (`1324/1546`) | 92,50% (`1430/1546`) | **95,54%** (`1477/1546`) | **97,61%** (`1509/1546`) |
+| **BM25 arricchito** | `BM25Okapi` | 66,36% (`1026/1546`) | 76,46% (`1182/1546`) | 86,42% (`1336/1546`) | 90,10% (`1393/1546`) | 94,83% (`1466/1546`) |
+
+### Takeaway principali
+1. **Importanza di validare su tutto `dev` (32 domini) e non solo su `dev_ablation` (6 domini)**:
+   - Sui 6 domini più difficili di `dev_ablation`, `BAAI/bge-small-en-v1.5` guadagna nettamente sulla baseline (**+4,96% R@5**, **+4,05% R@10**, **+1,35% R@20**).
+   - Estendendo a tutti i 32 domini di `dev` (1.546 query), **`all-MiniLM-L6-v2` arricchito** resta invece leggermente avanti a `bge-small` su R@5 (`75,87%` vs `74,51%`), R@10 (`85,90%` vs `85,64%`) e R@20 (`92,69%` vs `92,50%`), mentre `bge-small` supera tutti su R@30 (`95,54%`) e R@50 (`97,61%`).
+   - **Decisione progettuale**: mantenere **`all-MiniLM-L6-v2` come default** in `EnrichedEmbeddingScorer` (migliore su `dev` a K=5/10/20 e zero download extra rispetto alla baseline), lasciando `model_name` configurabile via parametro per eventuali test in ablation con `BAAI/bge-small-en-v1.5`.
+2. **Complementarità Embedding vs BM25**: sui domini con termini/parametri tecnici specifici (`music_tracker` `+21%` R@20, `computer_student` `+10,7%` R@20, `world_development_indicators` `+18,5%` R@5) BM25 batte gli embedding da soli — prova diretta del valore della fusione ibrida che verrà implementata da **Matilde** in `hybrid_shortlister.py`.
+
+---
+
+## 6. Stato di avanzamento e Checklist
+
+### Completato
 - [x] Creato feature branch `feat/enriched-scorers` allineato a `dev` (`configs/splits.json`, `docs/execution_plan_task2.md`, `docs/Q-A.md`).
 - [x] Configurato ambiente virtuale `.venv` con dipendenze leggere per il retrieval (`mcp`, `sentence-transformers`, `rank-bm25`, `langchain-core`, `pytest`).
 - [x] Scaricati i file ground truth della Task 2 (`data/train/capability_2_dashboard_apis/output/*.json`) e avviato il container Docker `capability_2_dashboard_apis`.
-- [x] Riprodotta la baseline `Recall@K` su `dev_ablation` (222 query: `R@5=62.61%`, `R@10=74.77%`, `R@20=85.59%`, `R@30=90.54%`, `R@50=96.85%`).
+- [x] Riprodotta la baseline `Recall@K` su `dev_ablation` (222 query) e su `dev` (1.546 query).
+- [x] Implementata `extract_tool_schema(tool)` compatibile con `mcp 1.x` (`inputSchema`), `mcp 2.x` (`input_schema`), `dict` e `StructuredTool` (`args_schema`).
+- [x] Implementata `build_enriched_tool_text(tool)` (nome + forma tokenizzata, descrizione, parametri, tipi, `enum`, `required`/`optional`).
+- [x] Implementato `agents/custom/scorers.py` (`EnrichedEmbeddingScorer`, `BM25ToolScorer`, wrapper `score_embedding` / `score_bm25`) conforme a `score(query, tools, parsed_query=None) -> dict[str, float]` in `[0.0, 1.0]`.
+- [x] Aggiornato `scripts/eval_tool_recall.py` (`input_schema`, `--split`, `--scorer`).
+- [x] Scritti ed eseguiti i test unitari in `tests/unit/test_scorers.py` (`pytest`).
+- [x] Eseguiti tutti i benchmark `Recall@K` su `dev_ablation` (222 query) e su `dev` (1.546 query): `baseline`, `embedding_enriched` (`MiniLM` e `BAAI/bge-small-en-v1.5`) e `bm25`.
+- [x] Aggiunto diagramma grafico dell'architettura (`docs/task2_architecture.svg`).
 
-### Da completare (Fasi 2–5)
-- [ ] Analisi dei fallimenti baseline su `dev_ablation` (ispezione schemi OpenAPI dei tool mancati su `music_tracker`, `shakespeare`, `computer_student`).
-- [ ] Funzione `extract_tool_schema(tool)` compatibile con `mcp 1.x` (`inputSchema`), `mcp 2.x` (`input_schema`), `dict` e `StructuredTool` (`args_schema`).
-- [ ] Rappresentazione testuale arricchita (`build_enriched_tool_text`: nome + forma tokenizzata, descrizione, parametri, tipi, `enum`, `required`/`optional`).
-- [ ] `agents/custom/scorers.py` con `EnrichedEmbeddingScorer` e `BM25ToolScorer` conformi a `score(query, tools, parsed_query=None) -> dict[str, float]` in `[0.0, 1.0]`.
-- [ ] Aggiornamento di `scripts/eval_tool_recall.py` (`input_schema`, `--split`, `--scorer`).
-- [ ] Benchmark comparativo `Recall@K` su `dev_ablation` (6 domini) e `dev` (32 domini): baseline vs embedding arricchito vs BM25.
-- [ ] Test unitari in `tests/unit/test_scorers.py` (`dict[str, float]` in `[0, 1]`, `parsed_query=None`/valorizzato, BM25 tutti zeri, `inputSchema`/`input_schema`/`StructuredTool`).
-- [ ] PR verso `dev` con tabella comparativa pronta per l'integrazione in `hybrid_shortlister.py` (Matilde).
+### Da completare
+- [ ] Commit pulito su `feat/enriched-scorers` e Pull Request verso `dev` per l'integrazione in `hybrid_shortlister.py` (Matilde).

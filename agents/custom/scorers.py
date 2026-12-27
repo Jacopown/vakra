@@ -1,0 +1,428 @@
+"""Enriched tool representations and [0, 1] normalized scorers (Embedding + BM25).
+
+Shared contract (docs/execution_plan_task2.md):
+    score(query, tools, parsed_query=None) -> dict[str, float]
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import re
+from typing import Any
+
+import numpy as np
+from rank_bm25 import BM25Okapi
+from sentence_transformers import SentenceTransformer
+
+# Glue words removed in BM25 only; keep SQL/logic words (not, no, top, most,
+# least, between, after, before, more, less, count, average, sum, etc.).
+_BM25_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does",
+        "for", "from", "had", "has", "have", "her", "his", "in", "is", "it",
+        "its", "of", "on", "or", "please", "that", "the", "their", "there",
+        "these", "they", "this", "those", "to", "was", "were", "what", "which",
+        "who", "whose", "with",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Tool metadata & OpenAPI schema extraction
+# ---------------------------------------------------------------------------
+
+def get_tool_name(tool: Any) -> str:
+    """Extract tool name from dict, MCP Tool, or LangChain StructuredTool."""
+    if isinstance(tool, dict):
+        return str(tool.get("name", ""))
+    return str(getattr(tool, "name", ""))
+
+
+def get_tool_description(tool: Any) -> str:
+    """Extract tool description from dict, MCP Tool, or LangChain StructuredTool."""
+    if isinstance(tool, dict):
+        return str(tool.get("description") or "")
+    return str(getattr(tool, "description", "") or "")
+
+
+def _extract_param_type(prop_info: dict[str, Any]) -> str:
+    """Extract a clean JSON Schema type name (handling Pydantic anyOf unions)."""
+    ptype = prop_info.get("type")
+    if isinstance(ptype, str) and ptype:
+        return ptype
+    for option in prop_info.get("anyOf", []):
+        if isinstance(option, dict) and option.get("type") not in (None, "null"):
+            return str(option["type"])
+    return "string"
+
+
+def _raw_schema_from_tool(tool: Any) -> dict[str, Any]:
+    """Extract raw JSON Schema dict from MCP 1.x/2.x, dict, or StructuredTool."""
+    if isinstance(tool, dict):
+        schema = (
+            tool.get("input_schema")
+            or tool.get("inputSchema")
+            or tool.get("parameters")
+        )
+        if isinstance(schema, dict):
+            return schema
+        args_schema = tool.get("args_schema")
+    else:
+        schema = getattr(tool, "inputSchema", None)
+        if schema is None:
+            schema = getattr(tool, "input_schema", None)
+        if isinstance(schema, dict):
+            return schema
+        args_schema = getattr(tool, "args_schema", None)
+
+    if isinstance(args_schema, dict):
+        return args_schema
+    if args_schema is not None:
+        if hasattr(args_schema, "model_json_schema"):
+            return args_schema.model_json_schema()
+        if hasattr(args_schema, "schema"):
+            return args_schema.schema()
+    return {}
+
+
+def extract_tool_schema(tool: Any) -> dict[str, Any]:
+    """Return normalized OpenAPI parameter metadata for a tool.
+
+    Compatible with:
+    - MCP 1.x Tool (``inputSchema``)
+    - MCP 2.x Tool (``input_schema``)
+    - ``dict`` with ``input_schema`` / ``inputSchema`` / ``parameters`` / ``args_schema``
+    - LangChain ``StructuredTool`` (Pydantic ``args_schema``)
+
+    Returns
+    -------
+    dict
+        ``{"properties": {name: {"type", "description", "required", ...}}, "required": [...]}``
+    """
+    raw = _raw_schema_from_tool(tool)
+    raw_props = raw.get("properties", {}) if isinstance(raw, dict) else {}
+    raw_required = raw.get("required", []) if isinstance(raw, dict) else []
+    required_set = set(raw_required) if isinstance(raw_required, (list, set, tuple)) else set()
+
+    properties: dict[str, dict[str, Any]] = {}
+    for param_name, prop_info in raw_props.items():
+        if not isinstance(prop_info, dict):
+            prop_info = {}
+        entry: dict[str, Any] = {
+            "type": _extract_param_type(prop_info),
+            "description": str(prop_info.get("description") or "").strip(),
+            "required": param_name in required_set,
+        }
+        if "enum" in prop_info and isinstance(prop_info["enum"], list):
+            entry["enum"] = prop_info["enum"]
+        properties[param_name] = entry
+
+    required_list = [p for p in properties if p in required_set]
+    return {"properties": properties, "required": required_list}
+
+
+# ---------------------------------------------------------------------------
+# Text normalization & enriched representation
+# ---------------------------------------------------------------------------
+
+def humanize_identifier(identifier: str) -> str:
+    """Convert snake_case / camelCase identifiers into space-separated words."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", identifier)
+    text = re.sub(r"[_\-/]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def tokenize_text(text: str, remove_stopwords: bool = True) -> list[str]:
+    """Tokenize text cleanly for BM25 (splitting snake_case and camelCase)."""
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    expanded = expanded.replace("_", " ")
+    tokens = re.findall(r"[a-z0-9]+", expanded.lower())
+    if remove_stopwords:
+        filtered = [tok for tok in tokens if tok not in _BM25_STOPWORDS]
+        return filtered if filtered else tokens
+    return tokens
+
+
+def build_enriched_tool_text(tool: Any) -> str:
+    """Build enriched textual representation of an API including OpenAPI params."""
+    name = get_tool_name(tool)
+    human_name = humanize_identifier(name)
+    description = get_tool_description(tool).strip()
+    schema = extract_tool_schema(tool)
+    properties = schema["properties"]
+
+    header = f"{human_name} ({name})" if human_name.lower() != name.lower() else name
+    parts = [f"{header}: {description}" if description else header]
+
+    if properties:
+        param_chunks: list[str] = []
+        for pname, pinfo in properties.items():
+            human_pname = humanize_identifier(pname)
+            pname_label = (
+                f"{human_pname} ({pname})"
+                if human_pname.lower() != pname.lower()
+                else pname
+            )
+            req_tag = "required" if pinfo["required"] else "optional"
+            meta = f"{pinfo['type']}, {req_tag}"
+            desc = pinfo["description"]
+            enum_vals = pinfo.get("enum")
+            chunk = f"{pname_label} [{meta}]"
+            if desc:
+                chunk += f": {desc}"
+            if enum_vals:
+                chunk += f" (values: {', '.join(str(v) for v in enum_vals)})"
+            param_chunks.append(chunk)
+        parts.append("Parameters: " + "; ".join(param_chunks))
+    else:
+        parts.append("Parameters: none")
+
+    return " | ".join(parts)
+
+
+def build_query_text(
+    query: str,
+    parsed_query: dict[str, Any] | None = None,
+    use_parsed_only: bool = False,
+) -> str:
+    """Combine raw query with optional structured parsed_query (from Member 1)."""
+    if not parsed_query:
+        return query
+
+    extra_parts: list[str] = []
+    op = parsed_query.get("operation")
+    if op and str(op).lower() != "other":
+        extra_parts.append(f"operation {op}")
+
+    target_output = parsed_query.get("target_output") or []
+    if isinstance(target_output, list) and target_output:
+        extra_parts.append("output " + " ".join(str(x) for x in target_output))
+    elif isinstance(target_output, str) and target_output.strip():
+        extra_parts.append(f"output {target_output}")
+
+    params = parsed_query.get("params") or []
+    param_bits: list[str] = []
+    for p in params:
+        if not isinstance(p, dict):
+            continue
+        hint = str(p.get("hint") or "").strip()
+        ptype = str(p.get("type") or "").strip()
+        bit = " ".join(x for x in (humanize_identifier(hint), ptype) if x)
+        if bit:
+            param_bits.append(bit)
+    if param_bits:
+        extra_parts.append("parameters " + ", ".join(param_bits))
+
+    structured = " | ".join(extra_parts)
+    if use_parsed_only and structured:
+        return structured
+    return f"{query} | {structured}" if structured else query
+
+
+# ---------------------------------------------------------------------------
+# Base & concrete scorers (all normalized in [0.0, 1.0])
+# ---------------------------------------------------------------------------
+
+class BaseToolScorer(ABC):
+    """Common interface for tool relevance scorers returning [0.0, 1.0] scores."""
+
+    @abstractmethod
+    def fit(self, tools: list[Any]) -> None:
+        """Pre-index a domain's tool catalog."""
+
+    @abstractmethod
+    def score(
+        self,
+        query: str,
+        tools: list[Any],
+        parsed_query: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
+        """Return ``{tool_name: score}`` normalized in ``[0.0, 1.0]``."""
+
+    @staticmethod
+    def _catalog_key(tools: list[Any]) -> tuple[tuple[str, str], ...]:
+        return tuple((get_tool_name(t), build_enriched_tool_text(t)) for t in tools)
+
+
+class EnrichedEmbeddingScorer(BaseToolScorer):
+    """Dense embedding scorer over enriched API representations."""
+
+    def __init__(
+        self,
+        model_name: str = "all-MiniLM-L6-v2",
+        normalization: str = "cosine",
+        use_parsed_only: bool = False,
+    ) -> None:
+        if normalization not in ("cosine", "minmax"):
+            raise ValueError("normalization must be 'cosine' or 'minmax'")
+        self.model_name = model_name
+        self.normalization = normalization
+        self.use_parsed_only = use_parsed_only
+        self.model = SentenceTransformer(model_name)
+
+        self._cache_key: tuple[tuple[str, str], ...] | None = None
+        self._tool_names: list[str] = []
+        self._tool_embs_normed: np.ndarray | None = None
+
+    def fit(self, tools: list[Any]) -> None:
+        if not tools:
+            self._cache_key = ()
+            self._tool_names = []
+            self._tool_embs_normed = None
+            return
+
+        key = self._catalog_key(tools)
+        if key == self._cache_key and self._tool_embs_normed is not None:
+            return
+
+        self._cache_key = key
+        self._tool_names = [name for name, _ in key]
+        texts = [text for _, text in key]
+
+        embs = self.model.encode(texts, convert_to_numpy=True)
+        norms = np.linalg.norm(embs, axis=1, keepdims=True)
+        self._tool_embs_normed = embs / np.where(norms == 0, 1.0, norms)
+
+    def score(
+        self,
+        query: str,
+        tools: list[Any],
+        parsed_query: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
+        if not tools:
+            return {}
+
+        self.fit(tools)
+        assert self._tool_embs_normed is not None
+
+        q_text = build_query_text(query, parsed_query, self.use_parsed_only)
+        q_emb = self.model.encode([q_text], convert_to_numpy=True)
+        q_norm = np.linalg.norm(q_emb, axis=1, keepdims=True)
+        q_emb_normed = q_emb / np.where(q_norm == 0, 1.0, q_norm)
+
+        sims = np.atleast_1d((self._tool_embs_normed @ q_emb_normed.T).squeeze())
+
+        if self.normalization == "minmax":
+            min_s = float(np.min(sims))
+            max_s = float(np.max(sims))
+            if max_s - min_s <= 1e-12:
+                normed = np.zeros_like(sims, dtype=float)
+            else:
+                normed = (sims - min_s) / (max_s - min_s)
+        else:
+            # Cosine similarity in [-1, 1] -> [0, 1], preserving absolute signal
+            normed = np.clip((sims + 1.0) / 2.0, 0.0, 1.0)
+
+        return {
+            name: float(val)
+            for name, val in zip(self._tool_names, normed)
+        }
+
+
+class BM25ToolScorer(BaseToolScorer):
+    """Lexical BM25 scorer over enriched API representations, normalized in [0, 1]."""
+
+    def __init__(
+        self,
+        k1: float = 1.5,
+        b: float = 0.75,
+        remove_stopwords: bool = True,
+        use_parsed_only: bool = False,
+    ) -> None:
+        self.k1 = k1
+        self.b = b
+        self.remove_stopwords = remove_stopwords
+        self.use_parsed_only = use_parsed_only
+
+        self._cache_key: tuple[tuple[str, str], ...] | None = None
+        self._tool_names: list[str] = []
+        self._bm25: BM25Okapi | None = None
+
+    def fit(self, tools: list[Any]) -> None:
+        if not tools:
+            self._cache_key = ()
+            self._tool_names = []
+            self._bm25 = None
+            return
+
+        key = self._catalog_key(tools)
+        if key == self._cache_key and self._bm25 is not None:
+            return
+
+        self._cache_key = key
+        self._tool_names = [name for name, _ in key]
+        corpus = [
+            tokenize_text(text, remove_stopwords=self.remove_stopwords)
+            for _, text in key
+        ]
+        self._bm25 = BM25Okapi(corpus, k1=self.k1, b=self.b)
+
+    def score(
+        self,
+        query: str,
+        tools: list[Any],
+        parsed_query: dict[str, Any] | None = None,
+    ) -> dict[str, float]:
+        if not tools:
+            return {}
+
+        self.fit(tools)
+        assert self._bm25 is not None
+
+        q_text = build_query_text(query, parsed_query, self.use_parsed_only)
+        q_tokens = tokenize_text(q_text, remove_stopwords=self.remove_stopwords)
+        if not q_tokens:
+            return {name: 0.0 for name in self._tool_names}
+
+        raw_scores = np.asarray(self._bm25.get_scores(q_tokens), dtype=float)
+        # Clip rare negative BM25 IDF values to 0.0 before scaling to [0, 1]
+        clipped = np.maximum(raw_scores, 0.0)
+        max_s = float(np.max(clipped))
+
+        if max_s <= 0.0:
+            normed = np.zeros_like(clipped, dtype=float)
+        else:
+            normed = clipped / max_s
+
+        return {
+            name: float(val)
+            for name, val in zip(self._tool_names, normed)
+        }
+
+
+# ---------------------------------------------------------------------------
+# Module-level cached wrappers matching the team's functional contract
+# ---------------------------------------------------------------------------
+
+_EMBEDDING_SCORERS: dict[tuple[str, str], EnrichedEmbeddingScorer] = {}
+_BM25_SCORER: BM25ToolScorer | None = None
+
+
+def score_embedding(
+    query: str,
+    tools: list[Any],
+    parsed_query: dict[str, Any] | None = None,
+    *,
+    model_name: str = "all-MiniLM-L6-v2",
+    normalization: str = "cosine",
+) -> dict[str, float]:
+    """Score tools with EnrichedEmbeddingScorer (cached per model & catalog)."""
+    key = (model_name, normalization)
+    if key not in _EMBEDDING_SCORERS:
+        _EMBEDDING_SCORERS[key] = EnrichedEmbeddingScorer(
+            model_name=model_name,
+            normalization=normalization,
+        )
+    return _EMBEDDING_SCORERS[key].score(query, tools, parsed_query=parsed_query)
+
+
+def score_bm25(
+    query: str,
+    tools: list[Any],
+    parsed_query: dict[str, Any] | None = None,
+) -> dict[str, float]:
+    """Score tools with BM25ToolScorer (cached per catalog)."""
+    global _BM25_SCORER
+    if _BM25_SCORER is None:
+        _BM25_SCORER = BM25ToolScorer()
+    return _BM25_SCORER.score(query, tools, parsed_query=parsed_query)
