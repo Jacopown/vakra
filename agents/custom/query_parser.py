@@ -26,6 +26,7 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -1712,3 +1713,584 @@ def create_query_parser(backend: str = "none", **kwargs: Any) -> QueryParser:
         f"Unknown query parser backend: {backend!r}. "
         "Available backends: 'none', 'empty', 'rule_based', 'llm', 'hybrid'."
     )
+
+
+# ---------------------------------------------------------------------------
+# Step S6 — Downstream Integration Helpers (soft scoring + tool_call prompt)
+# ---------------------------------------------------------------------------
+
+IntegrationMode = Literal["off", "pre", "post_top20", "tool_call", "pre+tool_call"]
+INTEGRATION_MODES: Tuple[str, ...] = ("off", "pre", "post_top20", "tool_call", "pre+tool_call")
+
+_OPENAPI_TYPE_MAP: Dict[str, ParamType] = {
+    "int": "int",
+    "integer": "int",
+    "float": "float",
+    "number": "float",
+    "double": "float",
+    "decimal": "float",
+    "bool": "bool",
+    "boolean": "bool",
+    "str": "str",
+    "string": "str",
+}
+
+_STOPWORDS_EN = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "get",
+    "give", "has", "have", "in", "is", "it", "its", "of", "on", "or", "per",
+    "retrieve", "retrieves", "return", "returns", "specific", "specified",
+    "that", "the", "their", "this", "to", "used", "value", "with",
+}
+
+
+def _normalize_schema_param_type(raw_type: Any) -> ParamType:
+    t = str(raw_type or "str").strip().lower()
+    return _OPENAPI_TYPE_MAP.get(t, "str")
+
+
+def extract_tool_schema_info(tool: Any) -> Dict[str, Any]:
+    """Extract normalized ``{name, description, params}`` from any VAKRA tool object.
+
+    Supports:
+    - Plain dicts with MCP ``inputSchema`` (``{"name", "description", "inputSchema"}``)
+    - Plain dicts from AST catalog (``{"name"/"operation_id", "description"/"summary", "params"}``)
+    - ``mcp.types.Tool`` objects (``.name``, ``.description``, ``.inputSchema``)
+    - LangChain ``StructuredTool`` objects (``.name``, ``.description``, ``.args_schema``)
+    """
+    if isinstance(tool, dict):
+        name = str(tool.get("name") or tool.get("operation_id") or "")
+        description = str(tool.get("description") or tool.get("summary") or "")
+        input_schema = tool.get("inputSchema") or tool.get("input_schema")
+        raw_params = tool.get("params")
+    else:
+        name = str(getattr(tool, "name", "") or "")
+        description = str(getattr(tool, "description", "") or "")
+        input_schema = getattr(tool, "inputSchema", None)
+        if input_schema is None:
+            args_schema = getattr(tool, "args_schema", None)
+            if isinstance(args_schema, dict):
+                input_schema = args_schema
+            elif args_schema is not None and hasattr(args_schema, "model_json_schema"):
+                try:
+                    input_schema = args_schema.model_json_schema()
+                except Exception:
+                    input_schema = None
+        raw_params = None
+
+    params: Dict[str, Dict[str, Any]] = {}
+    if isinstance(input_schema, dict) and isinstance(input_schema.get("properties"), dict):
+        req_set = set(input_schema.get("required") or [])
+        for p_name, p_spec in input_schema["properties"].items():
+            if not isinstance(p_spec, dict):
+                continue
+            p_type = p_spec.get("type")
+            if p_type is None and isinstance(p_spec.get("anyOf"), list):
+                for branch in p_spec["anyOf"]:
+                    if isinstance(branch, dict) and branch.get("type") not in {None, "null"}:
+                        p_type = branch.get("type")
+                        break
+            params[str(p_name)] = {
+                "type": _normalize_schema_param_type(p_type),
+                "required": str(p_name) in req_set,
+                "description": str(p_spec.get("description") or ""),
+            }
+    elif isinstance(raw_params, dict):
+        for p_name, p_spec in raw_params.items():
+            if not isinstance(p_spec, dict):
+                continue
+            params[str(p_name)] = {
+                "type": _normalize_schema_param_type(
+                    p_spec.get("type") or p_spec.get("schema_type")
+                ),
+                "required": bool(p_spec.get("required", True)),
+                "description": str(p_spec.get("description") or ""),
+            }
+
+    return {
+        "name": name,
+        "description": description,
+        "params": params,
+    }
+
+
+@lru_cache(maxsize=8192)
+def infer_tool_operations(tool_name: str, tool_description: str = "") -> Tuple[str, frozenset]:
+    """Infer a tool's semantic operation purely from its public name & description.
+
+    Never reads SQL or private server internals. Returns ``(primary_op, soft_ops)``
+    where ``primary_op`` is in ``OPERATION_VALUES`` and ``soft_ops`` includes
+    semantically compatible secondary operations (e.g. ``sum`` <-> ``count`` when
+    a summary mentions "total number ... sum").
+    """
+    name_low = tool_name.lower().replace("-", "_")
+    name_tokens = set(re.findall(r"[a-z0-9]+", name_low))
+    desc_low = " ".join((tool_description or "").lower().split())
+    # Focus primarily on the first sentence of the summary (describes the target output)
+    first_sent = desc_low.split(".", 1)[0] if desc_low else ""
+
+    detected: List[str] = []
+
+    # 1. Percentage / ratio / difference -> other (unless explicitly asking for max/min percentage)
+    is_other_name = bool(
+        name_tokens & {"percentage", "percent", "pct", "ratio", "proportion", "diff", "difference", "fraction", "rate"}
+    )
+    is_other_desc = bool(
+        re.search(
+            r"\b(?:percentage|proportion|ratio|difference|fraction|probability|share)\s+of\b"
+            r"|\b(?:difference|ratio)\s+between\b"
+            r"|\b(?:calculate|compute|retrieve|retrieves|return|returns)\s+(?:the\s+)?(?:percentage|proportion|ratio|difference|fraction)\b",
+            first_sent,
+        )
+    )
+    has_superlative_name = bool(
+        name_tokens & {
+            "max", "maximum", "highest", "most", "largest", "longest", "top",
+            "oldest", "newest", "latest", "heaviest", "tallest", "best", "greatest",
+            "min", "minimum", "lowest", "least", "smallest", "shortest", "bottom",
+            "youngest", "earliest", "lightest", "cheapest", "worst", "fewest",
+        }
+    )
+    if (is_other_name or is_other_desc) and not has_superlative_name:
+        detected.append("other")
+
+    # 2. Average / mean -> avg
+    if (name_tokens & {"avg", "average", "mean"}) or re.search(
+        r"\b(?:retrieve|retrieves|calculate|compute|return|returns|get|find)\s+(?:the\s+)?(?:average|mean)\b"
+        r"|\baverage\s+(?:number|score|price|rating|salary|age|duration|amount|value|count|weight|height|length|time|cost|distance)\b",
+        first_sent,
+    ):
+        detected.append("avg")
+
+    # 3. Sum -> sum
+    if (name_tokens & {"sum", "total_sum"}) or re.search(
+        r"\b(?:sum\s+of|total\s+sum|cumulative\s+sum|calculate\s+(?:and\s+return\s+)?the\s+sum)\b",
+        desc_low,
+    ):
+        detected.append("sum")
+
+    # 4. Count -> count (strict: name has count/num_of, or first sentence explicitly
+    #    asks to retrieve/return the count/number of ... — avoids "highest number of" & ID columns)
+    is_count_name = bool(name_tokens & {"count", "counts"}) or bool(
+        re.search(r"(?:^|_)(?:num|number)_of_", name_low)
+    )
+    is_count_desc = bool(
+        re.search(
+            r"\b(?:retrieve|retrieves|return|returns|get|gets|find|finds|calculate|calculates|compute|computes)\s+"
+            r"(?:the\s+)?(?:total\s+)?(?:number\s+of|count\s+of|count\b)"
+            r"|\bhow\s+many\b",
+            first_sent,
+        )
+    )
+    if is_count_name or is_count_desc:
+        detected.append("count")
+
+    # 5. Max / Top-K -> max
+    if (
+        name_tokens
+        & {
+            "max", "maximum", "highest", "most", "largest", "longest", "top",
+            "oldest", "newest", "latest", "heaviest", "tallest", "best", "greatest",
+        }
+    ) or re.search(
+        r"\b(?:highest|maximum|largest|longest|most\s+\w+|top\s+\d+|top\s+k|top\s+n|oldest|newest|latest|heaviest|tallest|greatest|best)\b",
+        first_sent,
+    ):
+        detected.append("max")
+
+    # 6. Min / Bottom-K -> min
+    if (
+        name_tokens
+        & {
+            "min", "minimum", "lowest", "least", "smallest", "shortest", "bottom",
+            "youngest", "earliest", "lightest", "cheapest", "worst", "fewest",
+        }
+    ) or re.search(
+        r"\b(?:lowest|minimum|smallest|shortest|least\s+\w+|bottom\s+\d+|youngest|earliest|lightest|cheapest|worst|fewest)\b",
+        first_sent,
+    ):
+        detected.append("min")
+
+    if not detected:
+        return "list", frozenset({"list"})
+
+    primary = detected[0]
+    soft = set(detected)
+    # Soft semantic bridges reflecting natural SQL/English overlap
+    if "sum" in soft:
+        soft.add("count")
+    if "max" in soft or "min" in soft:
+        soft.add("list")
+    return primary, frozenset(soft)
+
+
+@lru_cache(maxsize=16384)
+def _tokenize_hint_text(text: str) -> frozenset:
+    cleaned = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(text or ""))
+    tokens = set(re.findall(r"[a-z]{2,}", cleaned.lower().replace("_", " ")))
+    return frozenset(tokens - _STOPWORDS_EN)
+
+
+def _param_type_compatible_soft(
+    parsed_type: ParamType,
+    parsed_value: Any,
+    schema_type: ParamType,
+) -> bool:
+    """Tolerant compatibility matching S2/S5 schema findings (99.93% accuracy)."""
+    if parsed_type == schema_type:
+        return True
+    # int values frequently map to float/number or str (years/codes) in FastAPI schemas
+    if parsed_type == "int" and schema_type in {"float", "str"}:
+        return True
+    # bool values may map to str ("Yes"/"No"/"true") or int (1/0)
+    if parsed_type == "bool" and schema_type in {"str", "int"}:
+        return True
+    # float matching integer if whole number
+    if parsed_type == "float" and schema_type == "int":
+        try:
+            fv = float(parsed_value)
+            if fv.is_integer():
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _score_single_tool_detailed(
+    tool_info: Dict[str, Any],
+    parsed_query: Dict[str, Any],
+) -> Dict[str, float]:
+    """Compute per-signal soft compatibility scores in ``[0.0, 1.0]`` for one tool."""
+    q_op = str(parsed_query.get("operation") or "other")
+    q_params = parsed_query.get("params") or []
+    q_targets = parsed_query.get("target_output") or []
+
+    # 1. Operation compatibility score
+    tool_primary_op, tool_soft_ops = infer_tool_operations(
+        tool_info["name"], tool_info["description"]
+    )
+    if q_op == tool_primary_op:
+        op_score = 1.0
+    elif q_op in tool_soft_ops:
+        op_score = 0.75
+    elif q_op == "other" and tool_primary_op in {"count", "avg", "sum"}:
+        # Percentages/ratios/diffs are often described via count/sum/avg phrasing
+        op_score = 0.45
+    elif q_op == "list" and tool_primary_op in {"max", "min"}:
+        op_score = 0.40
+    elif q_op in {"max", "min"} and tool_primary_op == "list":
+        # Extreme attribute lookups often have generic "get_..." names
+        op_score = 0.50
+    elif q_op == "sum" and tool_primary_op == "count":
+        op_score = 0.65
+    elif q_op == "count" and tool_primary_op == "sum":
+        op_score = 0.65
+    else:
+        op_score = 0.0
+
+    # 2. Parameter count / missing-required soft penalty (respects 11.75% implicit DB params)
+    tool_params = tool_info["params"]
+    req_params = [
+        (pname, pspec)
+        for pname, pspec in tool_params.items()
+        if pspec.get("required", True)
+    ]
+    all_tool_params = list(tool_params.items())
+    r_count = len(req_params)
+    t_count = len(all_tool_params)
+    p_count = len(q_params)
+
+    if r_count <= p_count <= t_count:
+        count_score = 1.0
+    elif r_count == p_count + 1:
+        # 1 missing required param could easily be an implicit DB param -> gentle penalty
+        count_score = 0.65
+    elif r_count > p_count + 1:
+        # 2+ missing required params -> progressively stronger soft penalty
+        missing = r_count - p_count
+        count_score = max(0.0, 1.0 - 0.35 * missing)
+    else:
+        # p_count > t_count: query specifies filters not accepted by the tool
+        excess = p_count - t_count
+        if t_count == 0 and p_count >= 1:
+            count_score = max(0.0, 0.50 - 0.25 * (p_count - 1))
+        else:
+            count_score = max(0.0, 1.0 - 0.25 * excess)
+
+    # 3. Parameter type compatibility score (1-to-1 greedy match with tolerant schema types)
+    if t_count == 0 and p_count == 0:
+        type_score = 1.0
+    elif t_count == 0 or p_count == 0:
+        type_score = 0.25 if max(r_count, p_count) == 1 else 0.0
+    else:
+        # Prefer exact type matches first, then tolerant matches
+        used_t: set = set()
+        used_q: set = set()
+        matched = 0
+        for exact_only in (True, False):
+            for qi, qp in enumerate(q_params):
+                if qi in used_q:
+                    continue
+                q_t = _normalize_schema_param_type(qp.get("type"))
+                q_v = qp.get("value")
+                for ti, (_, tspec) in enumerate(all_tool_params):
+                    if ti in used_t:
+                        continue
+                    t_t = _normalize_schema_param_type(tspec.get("type"))
+                    ok = (q_t == t_t) if exact_only else _param_type_compatible_soft(q_t, q_v, t_t)
+                    if ok:
+                        used_q.add(qi)
+                        used_t.add(ti)
+                        matched += 1
+                        break
+        denom = max(r_count, p_count, 1)
+        type_score = min(1.0, matched / denom)
+
+    # 4. Hint & target_output lexical overlap against tool parameter names/descriptions
+    hint_tokens: set = set()
+    for qp in q_params:
+        hint_tokens |= _tokenize_hint_text(qp.get("hint", ""))
+    target_tokens: set = set()
+    for tgt in q_targets:
+        target_tokens |= _tokenize_hint_text(tgt)
+
+    tool_param_tokens: set = set()
+    for pname, pspec in all_tool_params:
+        tool_param_tokens |= _tokenize_hint_text(pname)
+        tool_param_tokens |= _tokenize_hint_text(pspec.get("description", ""))
+    tool_text_tokens = (
+        _tokenize_hint_text(tool_info["name"])
+        | _tokenize_hint_text(tool_info["description"])
+        | tool_param_tokens
+    )
+
+    if hint_tokens and tool_param_tokens:
+        hint_overlap = len(hint_tokens & tool_param_tokens) / len(hint_tokens)
+    elif not hint_tokens and not tool_param_tokens:
+        hint_overlap = 1.0
+    else:
+        hint_overlap = 0.5
+
+    if target_tokens and tool_text_tokens:
+        target_overlap = len(target_tokens & tool_text_tokens) / len(target_tokens)
+    else:
+        target_overlap = 0.5
+
+    lexical_score = 0.6 * hint_overlap + 0.4 * target_overlap
+
+    return {
+        "op": op_score,
+        "count": count_score,
+        "type": type_score,
+        "lexical": lexical_score,
+    }
+
+
+def score_tools_with_parsed_query_detailed(
+    tools: List[Any],
+    parsed_query: Optional[Dict[str, Any]],
+    *,
+    op_weight: float = 0.40,
+    count_weight: float = 0.30,
+    type_weight: float = 0.15,
+    lexical_weight: float = 0.15,
+) -> Dict[str, Dict[str, float]]:
+    """Compute detailed per-signal and combined ``[0, 1]`` scores for each tool."""
+    total_w = op_weight + count_weight + type_weight + lexical_weight
+    if total_w <= 0:
+        raise ValueError("Sum of scoring weights must be positive.")
+
+    results: Dict[str, Dict[str, float]] = {}
+    for tool in tools:
+        info = extract_tool_schema_info(tool)
+        t_name = info["name"]
+        if parsed_query is None:
+            results[t_name] = {
+                "op": 0.5,
+                "count": 0.5,
+                "type": 0.5,
+                "lexical": 0.5,
+                "combined": 0.5,
+            }
+            continue
+        parts = _score_single_tool_detailed(info, parsed_query)
+        combined = (
+            op_weight * parts["op"]
+            + count_weight * parts["count"]
+            + type_weight * parts["type"]
+            + lexical_weight * parts["lexical"]
+        ) / total_w
+        parts["combined"] = max(0.0, min(1.0, combined))
+        results[t_name] = parts
+    return results
+
+
+def score_tools_with_parsed_query(
+    tools: List[Any],
+    parsed_query: Optional[Dict[str, Any]],
+    *,
+    op_weight: float = 0.40,
+    count_weight: float = 0.30,
+    type_weight: float = 0.15,
+    lexical_weight: float = 0.15,
+) -> Dict[str, float]:
+    """Return a ``{tool_name: score_in_[0, 1]}`` dict compatible with ``scorers.py``.
+
+    Designed for direct consumption by ``agents/custom/scorers.py`` (Riccardo)
+    and ``agents/custom/hybrid_shortlister.py`` (Matilde). If ``parsed_query``
+    is ``None``, returns neutral ``0.5`` scores for every tool.
+    """
+    detailed = score_tools_with_parsed_query_detailed(
+        tools,
+        parsed_query,
+        op_weight=op_weight,
+        count_weight=count_weight,
+        type_weight=type_weight,
+        lexical_weight=lexical_weight,
+    )
+    return {name: vals["combined"] for name, vals in detailed.items()}
+
+
+def _minmax_normalize(scores: Dict[str, float]) -> Dict[str, float]:
+    if not scores:
+        return {}
+    vals = list(scores.values())
+    lo, hi = min(vals), max(vals)
+    if hi - lo <= 1e-12:
+        return {k: 0.5 for k in scores}
+    return {k: (v - lo) / (hi - lo) for k, v in scores.items()}
+
+
+def apply_parsed_query_rerank(
+    tools: List[Any],
+    base_scores: Dict[str, float],
+    parsed_query: Optional[Dict[str, Any]],
+    *,
+    mode: IntegrationMode = "pre",
+    top_k: int = 20,
+    rerank_pool_k: int = 20,
+    alpha: float = 0.40,
+    op_weight: float = 0.40,
+    count_weight: float = 0.30,
+    type_weight: float = 0.15,
+    lexical_weight: float = 0.15,
+) -> List[Any]:
+    """Rank/shortlist tools combining ``base_scores`` with soft ``parsed_query`` signals.
+
+    Supports the exact S6 pipeline placement switch:
+    - ``"off"`` / ``"tool_call"`` (or ``parsed_query is None`` or ``alpha <= 0``):
+      preserves the baseline ordering strictly by ``base_scores``.
+    - ``"pre"`` / ``"pre+tool_call"``: blends normalized ``base_scores`` and
+      ``parsed_query`` scores across the **entire** candidate catalog before
+      selecting ``top_k`` (empirically optimal in S6).
+    - ``"post_top20"``: takes the top ``rerank_pool_k`` (default 20) candidates
+      strictly by ``base_scores``, then softly reranks **only** within that pool.
+    """
+    if not tools:
+        return []
+
+    tool_names = [extract_tool_schema_info(t)["name"] for t in tools]
+    pinned = [t for t, n in zip(tools, tool_names) if n.startswith("query_")]
+    candidates = [(t, n) for t, n in zip(tools, tool_names) if not n.startswith("query_")]
+    remaining_slots = max(0, top_k - len(pinned))
+    if remaining_slots == 0 or not candidates:
+        return pinned[:top_k]
+
+    sorted_base = sorted(
+        candidates,
+        key=lambda tn: float(base_scores.get(tn[1], 0.0)),
+        reverse=True,
+    )
+
+    effective_mode = "pre" if mode == "pre+tool_call" else mode
+    if effective_mode not in {"pre", "post_top20"} or parsed_query is None or alpha <= 0.0:
+        return pinned + [t for t, _ in sorted_base[:remaining_slots]]
+
+    alpha_clamped = max(0.0, min(1.0, float(alpha)))
+
+    if effective_mode == "pre":
+        pool_tools = [t for t, _ in sorted_base]
+        pool_base = {n: float(base_scores.get(n, 0.0)) for _, n in sorted_base}
+        pool_base_norm = _minmax_normalize(pool_base)
+        qp_scores = score_tools_with_parsed_query(
+            pool_tools,
+            parsed_query,
+            op_weight=op_weight,
+            count_weight=count_weight,
+            type_weight=type_weight,
+            lexical_weight=lexical_weight,
+        )
+        reranked = sorted(
+            sorted_base,
+            key=lambda tn: (
+                (1.0 - alpha_clamped) * pool_base_norm[tn[1]]
+                + alpha_clamped * qp_scores[tn[1]]
+            ),
+            reverse=True,
+        )
+        return pinned + [t for t, _ in reranked[:remaining_slots]]
+
+    # mode == "post_top20": only rerank within top rerank_pool_k base candidates
+    pool_size = min(len(sorted_base), max(1, rerank_pool_k))
+    head = sorted_base[:pool_size]
+    tail = sorted_base[pool_size:]
+
+    head_tools = [t for t, _ in head]
+    head_base = {n: float(base_scores.get(n, 0.0)) for _, n in head}
+    head_base_norm = _minmax_normalize(head_base)
+    qp_scores = score_tools_with_parsed_query(
+        head_tools,
+        parsed_query,
+        op_weight=op_weight,
+        count_weight=count_weight,
+        type_weight=type_weight,
+        lexical_weight=lexical_weight,
+    )
+    reranked_head = sorted(
+        head,
+        key=lambda tn: (
+            (1.0 - alpha_clamped) * head_base_norm[tn[1]]
+            + alpha_clamped * qp_scores[tn[1]]
+        ),
+        reverse=True,
+    )
+    combined = reranked_head + tail
+    return pinned + [t for t, _ in combined[:remaining_slots]]
+
+
+def format_parsed_query_for_prompt(
+    parsed_query: Optional[Dict[str, Any]],
+) -> str:
+    """Format ``parsed_query`` as a compact, non-prescriptive hint for ``tool_call``.
+
+    Designed for optional injection into ``tool_executor.py`` (Jacopo) or the
+    ReAct agent system/user context. Returns ``""`` when ``parsed_query`` is
+    ``None`` so disabling the parser has zero prompt side-effects.
+    """
+    if not parsed_query:
+        return ""
+
+    op = parsed_query.get("operation", "other")
+    targets = parsed_query.get("target_output") or []
+    params = parsed_query.get("params") or []
+
+    lines = [
+        "[Structured Query Hint (soft guidance — always verify against tool schemas)]",
+        f"- Requested operation: {op}",
+    ]
+    if targets:
+        lines.append(f"- Target output: {', '.join(str(t) for t in targets)}")
+    if params:
+        lines.append("- Explicit filter/limit values found in query:")
+        for p in params:
+            hint = p.get("hint", "value")
+            val = p.get("value")
+            ptype = p.get("type", "str")
+            lines.append(f"  - {hint} = {json.dumps(val, ensure_ascii=False)} ({ptype})")
+    else:
+        lines.append("- Explicit filter/limit values found in query: none")
+
+    lines.append(
+        "- Note: Some endpoints expect domain-specific encodings (e.g. abbreviations, "
+        "SQL '%' wildcards) or implicit parameters; follow the selected tool's schema."
+    )
+    return "\n".join(lines)

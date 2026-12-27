@@ -537,8 +537,79 @@ Pertanto:
 
 ## Step S6 — Integrazione nei 3 Punti della Pipeline (Ablation)
 
-> *Da compilare al termine di Step S6 (se `GO` o `PARTIAL_GO`; altrimenti motivare lo skip).*
-> Contenuti previsti: confronto sperimentale tra inserimento **a priori (pre-shortlisting)**, **post top-20 (reranking)** e **supporto in chiamata tool** su `Recall@K`, `ExactMatch` e `Accuracy` su `dev_ablation`, scelta della configurazione finale.
+**Stato**: `DONE` · **Configurazione Vincente**: **`pre+tool_call` (`alpha=0,40`)** · **Checkpoint Git**: tag `qp-s6` (`feat/query-parser`) · **Data**: `2026-12-27`  
+**Artefatti aggiunti/aggiornati**: `agents/custom/query_parser.py` (`extract_tool_schema_info`, `infer_tool_operations`, `score_tools_with_parsed_query`, `score_tools_with_parsed_query_detailed`, `apply_parsed_query_rerank`, `format_parsed_query_for_prompt`, `INTEGRATION_MODES`), `agents/custom/__init__.py`, `scripts/eval_query_parser_integration.py`, `output/r10_s6_retrieval_hybrid_v3_dev.json`, `output/r10b_s6_retrieval_rules_dev.json`, `output/r11_s6_tool_call_dev_ablation.json`.
+
+### S6.1 — Design degli helper di integrazione *soft* (zero leak SQL, contratto pronto per il team)
+
+In coerenza con la decisione **`PARTIAL_GO`** di `S5` (mai filtri hard di esclusione, solo segnali *soft* normalizzati in `[0, 1]`), abbiamo implementato in `agents/custom/query_parser.py` funzioni riutilizzabili direttamente da Riccardo (`scorers.py`), Matilde (`hybrid_shortlister.py`) e Jacopo (`tool_executor.py`), usando **esclusivamente i metadati pubblici OpenAPI/MCP** (`name`, `description`, `inputSchema`) senza mai leggere SQL o database:
+1. **`score_tools_with_parsed_query(tools, parsed_query) -> dict[str, float]`** (firma compatibile con `scorers.py`): combina 4 sotto-segnali in `[0, 1]` con pesi bilanciati (`0,40` operazione · `0,30` conteggio/penalità `required` · `0,15` compatibilità tipi tollerante · `0,15` overlap lessicale `hint`/`target_output`):
+   - **Operazione (`infer_tool_operations`)**: deduce l'operazione semantica dell'API solo da `name` + `summary` OpenAPI (verificata offline contro SQL sui `3.372` endpoint `dev`: **`89,09%` exact / `93,36%` soft**).
+   - **Penalità `required` asimmetrica**: punteggio `1,0` se `R <= P <= T`; penalità morbida `0,65` per `R = P + 1` (rispettando l'`11,75%` di parametri impliciti DB); penalità progressiva per `R >= P + 2` o eccesso di filtri.
+   - **Tipi & overlap lessicale**: matching 1-a-1 tollerante (`99,93%` accuratezza tipi in `S5`) + overlap dei token `hint`/`target_output` con nomi e descrizioni dei parametri dell'API.
+2. **`apply_parsed_query_rerank(tools, base_scores, parsed_query, mode=..., alpha=0.40)`**: implementa lo switch modulare `off | pre | post_top20 | tool_call | pre+tool_call` fondendo `(1 - alpha) * base_norm + alpha * qp_score`.
+3. **`format_parsed_query_for_prompt(parsed_query)`**: genera un blocco compatto (`~86` token) non prescrittivo per il punto `tool_call` (*"soft guidance — always verify against tool schemas"*), oppure `""` se `parsed_query is None`.
+
+### S6.2 — Punto 1 (`pre`) vs Punto 2 (`post_top20`): Retrieval Ablation su tutti i 32 domini `dev` (`1.546` query, `3.372` tool)
+
+*Verifica di parità con il container Docker MCP*: il catalogo estratto staticamente da `environment/m3/rest/server/*.py` riproduce al **100,0%** (al decimo di punto) i numeri della baseline MCP live (`all-MiniLM-L6-v2`) documentati da Jacopo in `docs/riepilogo_setup_e_baseline.md`: `hockey` (`R@5=70,0%`, `R@20=90,0%`), `shakespeare` (`54,3%` / `85,7%`), `music_tracker` (`47,4%` / `63,2%`), `computer_student` (`R@20=78,6%`), `mondial_geo` (`R@20=100,0%`).
+
+#### Tabella S6.1 — Ablation di Retrieval su tutto il Dev-Set (`dev`, `n=1.546`, `32` domini)
+
+| Configurazione (`R10` / `R10b`) | Parser | MRR | Mean / Med Rank | R@1% | R@3% | R@5% | R@10% | R@20% *(miss)* | R@30% |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`off`** *(baseline `all-MiniLM-L6-v2`)* | — | 0,5906 | 6,39 / 2 | 45,15 | 67,27 | 75,81 | 86,03 | 92,63 (`114`) | 95,08 |
+| `post_top20` (`a=0,15`) | `Hybrid v3` | 0,6167 | — / — | 48,32 | 69,79 | 78,40 | 87,58 | 92,63 (`114`) | 95,08 |
+| `post_top20` (`a=0,40`) | `Hybrid v3` | 0,6539 | 5,66 / 1 | 52,46 | 74,06 | 82,73 | 90,17 | 92,63 (`114`) | 95,08 |
+| `post_top20` (`a=0,50`) | `Hybrid v3` | 0,6658 | 5,51 / 1 | 53,49 | 75,81 | 84,41 | 90,56 | 92,63 (`114`) | 95,08 |
+| `pre` (`a=0,25`, picco MRR) | `RuleBased` | 0,6590 | — / — | 52,26 | 75,94 | 82,99 | 90,56 | 95,41 (`71`) | 97,35 |
+| `pre` (`a=0,40`) | `RuleBased` | 0,6473 | — / — | 50,65 | 74,64 | 82,47 | 91,40 | 96,31 (`57`) | 97,93 |
+| `pre` (`a=0,15`) | `Hybrid v3` | 0,6517 | 4,85 / 1 | 51,81 | 74,19 | 82,73 | 90,43 | 94,50 (`85`) | 96,51 |
+| `pre` (`a=0,30`) | `Hybrid v3` | 0,6847 | 3,88 / 1 | 55,37 | 77,94 | 86,16 | 92,50 | 96,18 (`59`) | 97,99 |
+| **`pre` (`a=0,40`, default)** | **`Hybrid v3`** | **0,6905** | **3,62 / 1** | **56,14** | **78,40** | **86,55** | 92,30 | **97,02** (**`46`**) | 98,32 |
+| **`pre` (`a=0,45`, picco MRR)** | **`Hybrid v3`** | **0,6916** | **3,59 / 1** | **56,60** | 77,36 | 85,96 | **92,63** | **97,02** (**`46`**) | **98,38** |
+| `pre` (`a=0,50`, inizio calo) | `Hybrid v3` | 0,6873 | — / — | 56,21 | 77,17 | 85,06 | 92,37 | 96,70 (`51`) | 98,19 |
+
+*Nota sui `46` miss residui a `R@20`*: `3` sono dovuti a `operation_id` troncati sotto i 64 caratteri nei file server di `genes`/`world` (irraggiungibili per qualunque shortlister), quindi sulle `1.543` query raggiungibili `pre` raggiunge **`1.500 / 1.543 = 97,21%` di `Recall@20`**.
+
+#### Tabella S6.2 — Ablation dei 4 sotto-segnali (`pre`, `a=0,15`, `dev` `n=1.546`) e controllo di generalizzazione
+
+| Sotto-segnale isolato (`Hybrid v3`, `pre`, `a=0,15`) | MRR | Δ MRR vs `off` | R@5% | Δ R@5 | R@20% | Δ R@20 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `off` (baseline pura) | 0,5906 | — | 75,81 | — | 92,63 | — |
+| Solo `count` *(penalità `required`)* | 0,6174 | +0,0268 | 79,24 | +3,43 pp | 93,34 | +0,71 pp |
+| Solo `op` *(operazione API)* | 0,6250 | +0,0344 | 80,72 | +4,91 pp | **94,57** | **+1,94 pp** |
+| Solo `type` *(compatibilità tipi)* | 0,6297 | +0,0391 | 80,08 | +4,27 pp | 93,73 | +1,10 pp |
+| Solo `lexical` *(`hint` + `target_output`)* | 0,6492 | +0,0586 | 80,66 | +4,85 pp | 94,31 | +1,68 pp |
+| `op + count` | 0,6361 | +0,0455 | 82,08 | +6,27 pp | 94,50 | +1,87 pp |
+| `op + count + type` | 0,6432 | +0,0526 | 82,47 | +6,66 pp | 94,50 | +1,87 pp |
+| **Tutti e 4 combinati (`op+count+type+lex`)** | **0,6517** | **+0,0611** | **82,73** | **+6,92 pp** | 94,50 | +1,87 pp |
+
+- **Zero overfitting confermato (`dev_ablation` → `26` domini `dev` unseen, `n=1.324`)**: selezionando la configurazione ottima solo su `dev_ablation` (`222`q: `off MRR=0,4950 / R@20=85,59%` → `pre_a45 MRR=0,5929 / R@20=95,05%`), sui **26 domini unseen (`1.324`q)** si ottiene `MRR 0,6066 → 0,7081` (`+0,1015`), `R@5 78,02% → 87,76%` (`+9,74 pp`), `R@20 93,81% → 97,36%` (`+3,55 pp`).
+- **Impatto sui domini ostici segnalati nella baseline di Jacopo (`off` → `pre_a45`)**: `music_tracker` `R@20 63,2% → 94,7%` (**`+31,6 pp`**), `computer_student` `78,6% → 92,9%` (**`+14,3 pp`**), `shakespeare` `85,7% → 94,3%` (`+8,6 pp`; `R@5 54,3% → 74,3%`), `hockey` `90,0% → 96,7%` (`+6,7 pp`), `food_inspection` `95,7% → 100,0%`.
+- **Compressione gratis del contesto**: con `pre` (`a=0,45`), **`Recall@10` (`92,63%`) eguaglia esattamente la `Recall@20` della baseline (`92,63%`)** — aprendo alla possibilità di dimezzare i tool passati all'LLM a parità di copertura.
+- **Vantaggio downstream di `Hybrid v3` su `RuleBased`**: `RuleBased` raggiunge il picco già a `a=0,25` (`MRR 0,6590`) e poi decade (`0,6349` a `a=0,45`), mentre `Hybrid v3` scala fino a `a=0,45` (`MRR 0,6916`, **`+0,0326 MRR`, `+4,34 pp R@1`, `+1,61 pp R@20`** sopra il picco di `RuleBased`).
+
+### S6.3 — Punto 3 (`tool_call`) e confronto end-to-end dei 3 punti su `dev_ablation` (`n=222`, `Qwen2.5-7B-Instruct`)
+
+Abbiamo valutato la selezione nativa dell'endpoint e compilazione argomenti (`llama-server --jinja`, `Qwen2.5-7B-Instruct`, `temperature=0`, `top_k=20`) su tutte le `222` query di `dev_ablation` confrontando 5 configurazioni controllate (`R11`, `output/r11_s6_tool_call_dev_ablation.json`).
+
+#### Tabella S6.3 — Ablation di `tool_call` sui 3 punti della pipeline (`R11`, `dev_ablation`, `n=222`, `top_k=20`)
+
+| Condizione (`R11`) | Punto testato | R@20% | Called% | Tool Acc% | Tool\|InK% | Schema Valid% | Full EM (Strict) | Full EM (Norm) | Avg Tok | Latency (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`off_baseline`** | Nessuno (`off`) | 85,59 | 95,95 | 60,36 (`134`) | 70,53 | 94,14 | 53,15 (`118`) | 53,60 (`119`) | 2.574 | 2.488 |
+| `post20_a40_no_hint` | Punto 2 (`post_top20`) | 85,59 | 95,50 | 61,71 (`+1,35`) | 72,11 | 93,24 | 51,80 (`-1,35`) | 52,25 (`-1,35`) | 2.574 | 2.523 |
+| `tool_call_hint_only` | Punto 3 (`tool_call`) | 85,59 | 98,20 | 63,51 (**`+3,15`**) | **74,21** | 94,14 | 54,05 (`+0,90`) | 54,95 (`+1,35`) | 2.660 | 2.686 |
+| `pre_a40_no_hint` | Punto 1 (`pre`) | **94,14** | 95,95 | 64,41 (**`+4,05`**) | 68,42 | 93,69 | 55,86 (`+2,71`) | 56,31 (`+2,71`) | **2.489** | 2.646 |
+| **`pre_a40_plus_hint`** | **Punto 1 + 3 (`pre+tool_call`)** | **94,14** | **98,65** | **68,02** (**`+7,66 pp`**) | 72,25 | **95,95** (`+1,81`) | **57,21** (**`+4,06 pp`**) | **58,11** (**`+4,51 pp`**) | **2.576** | **2.421** |
+
+### S6.4 — Conclusione operativa per la pipeline del team
+
+I risultati sperimentali sui 3 punti sono nettissimi e coerenti tra retrieval (`1.546`q) e `tool_call` (`222`q):
+1. **Punto 1 (`pre`, `alpha=0,40`) — RACCOMANDATO**: abbatte del `60%` gli shortlister miss a `K=20` (`92,63% → 97,02%`), raddoppia la velocità di convergenza del ranking (rank mediano `2 → 1`, medio `6,39 → 3,62`) e alza da solo `ToolAcc` di `+4,05 pp` e `Full EM` di `+2,71 pp` risparmiando `85` token di prompt.
+2. **Punto 2 (`post_top20`) — SCARTATO**: non può recuperare i tool fuori dai top-20 e nel test `tool_call` riduce `Full EM` (`-1,35 pp`).
+3. **Punto 3 (`tool_call` soft hint) — RACCOMANDATO IN SINERGIA CON `pre` (`pre+tool_call`)**: da solo aggiunge `+3,15 pp` di `ToolAcc` (`+3,68 pp` su `Tool|InK`); combinato con `pre` genera una **sinergia super-additiva** che porta `ToolAcc` da `60,36%` a **`68,02%` (`+7,66 pp`, `+17` query risolte)**, `Full EM (Norm)` da `53,60%` a **`58,11%` (`+4,51 pp`)**, `Schema Valid` a **`95,95%`**, `Called%` a **`98,65%`** — a **costo netto di token nullo (`+2` token)** e latenza media leggermente inferiore (`2.421 ms` vs `2.488 ms`)!
 
 ---
 

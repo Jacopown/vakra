@@ -3,6 +3,8 @@
 from agents.custom.query_parser import (
     EmptyQueryParser,
     HybridQueryParser,
+    INTEGRATION_MODES,
+    IntegrationMode,
     LLMQueryParser,
     NullQueryParser,
     OperationType,
@@ -11,12 +13,20 @@ from agents.custom.query_parser import (
     ParsedQuery,
     QueryParser,
     RuleBasedQueryParser,
+    apply_parsed_query_rerank,
     create_query_parser,
+    extract_tool_schema_info,
+    format_parsed_query_for_prompt,
+    infer_tool_operations,
+    score_tools_with_parsed_query,
+    score_tools_with_parsed_query_detailed,
 )
 
 __all__ = [
     "EmptyQueryParser",
     "HybridQueryParser",
+    "INTEGRATION_MODES",
+    "IntegrationMode",
     "LLMQueryParser",
     "NullQueryParser",
     "OperationType",
@@ -25,5 +35,11 @@ __all__ = [
     "ParsedQuery",
     "QueryParser",
     "RuleBasedQueryParser",
+    "apply_parsed_query_rerank",
     "create_query_parser",
+    "extract_tool_schema_info",
+    "format_parsed_query_for_prompt",
+    "infer_tool_operations",
+    "score_tools_with_parsed_query",
+    "score_tools_with_parsed_query_detailed",
 ]
