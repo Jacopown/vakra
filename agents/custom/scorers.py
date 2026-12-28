@@ -352,6 +352,21 @@ class BaseToolScorer(ABC):
         return tuple((get_tool_name(t), self._tool_text(t)) for t in tools)
 
 
+def get_model_prefixes(model_name: str) -> tuple[str, str]:
+    """Return ``(query_prefix, passage_prefix)`` for retrieval embedding models.
+
+    - ``BAAI/bge-*-en*`` uses an asymmetric query instruction prefix.
+    - ``intfloat/e5-*`` expects ``query: `` / ``passage: `` prefixes.
+    - Symmetric / instruction-free models (MiniLM, Granite, MPNet) use empty prefixes.
+    """
+    lower = model_name.lower()
+    if "bge-" in lower and "-en" in lower:
+        return ("Represent this sentence for searching relevant passages: ", "")
+    if "e5-" in lower:
+        return ("query: ", "passage: ")
+    return ("", "")
+
+
 class EnrichedEmbeddingScorer(BaseToolScorer):
     """Dense embedding scorer over enriched API representations."""
 
@@ -363,12 +378,19 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
         model_name: str = "all-MiniLM-L6-v2",
         normalization: str = "cosine",
         use_parsed_only: bool = False,
+        query_prefix: str | None = None,
+        passage_prefix: str | None = None,
     ) -> None:
         if normalization not in ("cosine", "minmax"):
             raise ValueError("normalization must be 'cosine' or 'minmax'")
         self.model_name = model_name
         self.normalization = normalization
         self.use_parsed_only = use_parsed_only
+        default_q_prefix, default_p_prefix = get_model_prefixes(model_name)
+        self.query_prefix = default_q_prefix if query_prefix is None else query_prefix
+        self.passage_prefix = (
+            default_p_prefix if passage_prefix is None else passage_prefix
+        )
         self.model = SentenceTransformer(model_name)
 
         self._cache_key: tuple[tuple[str, str], ...] | None = None
@@ -388,7 +410,7 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
 
         self._cache_key = key
         self._tool_names = [name for name, _ in key]
-        texts = [text for _, text in key]
+        texts = [f"{self.passage_prefix}{text}" for _, text in key]
 
         embs = self.model.encode(texts, convert_to_numpy=True)
         norms = np.linalg.norm(embs, axis=1, keepdims=True)
@@ -407,7 +429,8 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
         assert self._tool_embs_normed is not None
 
         q_text = build_query_text(query, parsed_query, self.use_parsed_only)
-        q_emb = self.model.encode([q_text], convert_to_numpy=True)
+        q_input = f"{self.query_prefix}{q_text}"
+        q_emb = self.model.encode([q_input], convert_to_numpy=True)
         q_norm = np.linalg.norm(q_emb, axis=1, keepdims=True)
         q_emb_normed = q_emb / np.where(q_norm == 0, 1.0, q_norm)
 

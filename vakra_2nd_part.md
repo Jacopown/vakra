@@ -257,3 +257,56 @@ Tutti gli esperimenti v2 vengono testati in isolamento uno alla volta su `dev_ab
   - In **Exp 2a**, il field boost aggressivo sul nome (`name_weight=3`) penalizzava `R@5` (`-2,70%` su `dev_ablation`, `-0,90%` su `dev`) favorendo API sbagliate con nomi lunghi.
   - Isolando il solo **stemming leggero + token puliti senza boilerplate (`Exp 2b`)**, BM25 guadagna su **4 metriche su 5 su tutto `dev`** (`R@10 +0,52%`, `R@20 +0,19%`, `R@30 +1,10%`, `R@50 +1,16%`) e su `dev_ablation` fa un salto di **+3,15% su R@20** (`83,78% → 86,94%`, superando la baseline MiniLM `85,59%`!), con picchi del **`89,5%`** su `music_tracker` (`+26,3%` sulla baseline!) e **`92,9%`** su `computer_student` (`+14,3%`). Configurazione **Exp 2b mantenuta**.
 
+### Esperimento 3 — Modelli Embedding Retrieval + Prefissi Query/Passage Automatici
+- **Ipotesi:** in v1, `BAAI/bge-small-en-v1.5` era stato valutato **senza** il prefisso asimmetrico di retrieval (`"Represent this sentence for searching relevant passages: "`) e con il testo verboso v1. Con il testo pulito di **Exp 1** (`build_embedding_tool_text`) e i prefissi ufficiali automatici (`get_model_prefixes`), encoder addestrati specificamente per retrieval asimmetrico (`bge-small`, `bge-base`, `e5-base`, `granite-embedding-english-r2`) dovrebbero superare nettamente `all-MiniLM-L6-v2` sia su `dev_ablation` sia su tutti i 32 domini di `dev`.
+- **Modifica applicata (`agents/custom/scorers.py`):**
+  - Aggiunta `get_model_prefixes(model_name)` che applica automaticamente:
+    - `BAAI/bge-*-en*` → `query_prefix="Represent this sentence for searching relevant passages: "`, `passage_prefix=""`;
+    - `intfloat/e5-*` → `query_prefix="query: "`, `passage_prefix="passage: "`;
+    - altri modelli (`all-MiniLM-L6-v2`, `granite-embedding-english-r2`, ecc.) → prefissi vuoti (comportamento invariato).
+  - Integrati `query_prefix` e `passage_prefix` (anche sovrascrivibili via costruttore) in `EnrichedEmbeddingScorer`.
+- **Risultati su `dev_ablation` (6 domini, 222 query — screening modelli):**
+
+| Modello (`build_embedding_tool_text` + prefissi auto) | R@5 | R@10 | R@20 | R@30 | R@50 | Delta R@5 vs Base |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline (`name: desc`, `all-MiniLM-L6-v2`) | 62,61% (`139`) | 74,77% (`166`) | 85,59% (`190`) | 90,54% (`201`) | 96,85% (`215`) | — |
+| Exp 1 (`all-MiniLM-L6-v2`) | 63,96% (`142`) | 76,13% (`169`) | 84,23% (`187`) | 90,99% (`202`) | 95,95% (`213`) | +1,35% |
+| Exp 3a (`BAAI/bge-small-en-v1.5` + prefisso) | 69,37% (`154`) | 78,38% (`174`) | 88,29% (`196`) | 92,79% (`206`) | 96,85% (`215`) | +6,76% |
+| Exp 3c (`intfloat/e5-base-v2` + prefissi) | 68,02% (`151`) | 79,73% (`177`) | 86,04% (`191`) | 90,09% (`200`) | 95,50% (`212`) | +5,41% |
+| Exp 3d (`ibm-granite/granite-embedding-english-r2`) | 74,32% (`165`) | 80,63% (`179`) | 87,84% (`195`) | 91,44% (`203`) | 95,95% (`213`) | +11,71% |
+| **Exp 3b (`BAAI/bge-base-en-v1.5` + prefisso)** | **77,48%** (`172`) | **86,04%** (`191`) | **91,89%** (`204`) | **95,05%** (`211`) | **97,30%** (`216`) | **+14,86%** |
+
+- **Analisi screening `dev_ablation`:** **`BAAI/bge-base-en-v1.5`** (con prefisso BGE + `build_embedding_tool_text`) domina nettamente **tutte e 5 le metriche**:
+  - `Recall@5`: `62,61% → 77,48%` (**+14,86%**, +33 query nei primi 5 posti);
+  - `Recall@10`: `74,77% → 86,04%` (**+11,26%**, superando con soli 10 tool la `Recall@20` della baseline `85,59%`!);
+  - `Recall@20`: `85,59% → 91,89%` (**+6,31%**, quasi dimezzati i miss da 32 a 18), con miglioramenti enormi su tutti i 6 domini (`computer_student` R@5 `+32,1%`, `world_development_indicators` R@10 `+22,2%`, `shakespeare` R@10 `+17,1%`, `music_tracker` R@20 `+15,8%`, `hockey` R@20 `95,6%`, `food_inspection` R@20 `100%`).
+  - Anche il confronto `bge-small` v1 senza prefisso (`67,57%` R@5, `86,94%` R@20) vs Exp 3a con prefisso + testo pulito (`69,37%` R@5, `88,29%` R@20) conferma il guadagno diretto dei prefissi asimmetrici.
+  - Runner-up: `ibm-granite/granite-embedding-english-r2` (`74,32%` R@5, particolarmente forte su `hockey` con `82,2%` R@5 e `91,1%` R@10).
+
+- **Validazione dei top-2 su tutto `dev` (32 domini, 1.546 query):**
+
+| Modello | R@5 | R@10 | R@20 | R@30 | R@50 | Esito |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline (`name: desc`, `all-MiniLM-L6-v2`) | 75,81% (`1172`) | 86,03% (`1330`) | 92,63% (`1432`) | 95,08% (`1470`) | 97,54% (`1508`) | rif. |
+| Exp 1 (`all-MiniLM-L6-v2`) | 76,20% (`1178`) | 86,61% (`1339`) | 92,04% (`1423`) | 95,47% (`1476`) | 97,61% (`1509`) | rif. |
+| Exp 3d (`ibm-granite/granite-embedding-english-r2`) | 78,65% (`1216`) | 86,87% (`1343`) | 93,66% (`1448`) | 96,18% (`1487`) | 98,12% (`1517`) | +2,85% R@5 vs Base |
+| **Exp 3b (`BAAI/bge-base-en-v1.5` + prefisso)** | **82,21%** (`1271`) | **89,39%** (`1382`) | **94,95%** (`1468`) | **96,83%** (`1497`) | **98,25%** (`1519`) | **VINCITORE** (+6,40% R@5, +3,36% R@10, +2,33% R@20 vs Base) |
+
+- **Analisi finale Exp 3 su tutto `dev`:** **`BAAI/bge-base-en-v1.5`** (con prefisso BGE + testo pulito `build_embedding_tool_text`) conferma integralmente il salto su tutte le 1.546 query:
+  - **`R@5`: `75,81% → 82,21%`** (**+6,40%**, **+99 query** portate nei primi 5 posti);
+  - **`R@10`: `86,03% → 89,39%`** (**+3,36%**, **+52 query**);
+  - **`R@20`: `92,63% → 94,95%`** (**+2,33%**, miss ridotti quasi di un terzo: da 114 a 78);
+  - batte nettamente anche `ibm-granite/granite-embedding-english-r2` su tutte e 5 le metriche (`+3,56%` su R@5, `+2,52%` su R@10, `+1,29%` su R@20).
+
+### Riepilogo Progressione Complessiva (Baseline → v1 → v2 finale su `dev`, 1.546 query)
+
+| Versione | Scorer | R@5 | R@10 | R@20 | R@30 | R@50 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | `ToolShortlister` (`MiniLM`, `name: desc`) | 75,81% | 86,03% | 92,63% | 95,08% | 97,54% |
+| **v1** | `EnrichedEmbeddingScorer` (`MiniLM`, testo full) | 75,87% | 85,90% | 92,69% | 95,41% | 97,22% |
+| **v2 (Exp 1)** | `EnrichedEmbeddingScorer` (`MiniLM`, testo pulito) | 76,20% | 86,61% | 92,04% | 95,47% | 97,61% |
+| **v2 (Exp 3b)** | **`EnrichedEmbeddingScorer` (`BAAI/bge-base-en-v1.5` + prefisso + testo pulito)** | **82,21%** *(+6,40%)* | **89,39%** *(+3,36%)* | **94,95%** *(+2,33%)* | **96,83%** *(+1,75%)* | **98,25%** *(+0,71%)* |
+| **v1** | `BM25ToolScorer` (no stem, boilerplate) | 66,36% | 76,46% | 86,42% | 90,10% | 94,83% |
+| **v2 (Exp 2b)** | **`BM25ToolScorer` (light stem + token puliti)** | 65,72% | **76,97%** *(+0,52%)* | **86,61%** *(+0,19%)* | **91,20%** *(+1,10%)* | **95,99%** *(+1,16%)* |
+
+

@@ -11,6 +11,7 @@ from agents.custom.scorers import (
     build_embedding_tool_text,
     build_enriched_tool_text,
     extract_tool_schema,
+    get_model_prefixes,
     light_stem,
     score_bm25,
     score_embedding,
@@ -181,6 +182,19 @@ def test_bm25_scorer_range_ranking_and_zero_case():
     p_scores = score_bm25("students in pre phase", tools, parsed_query=parsed)
     assert all(0.0 <= v <= 1.0 for v in p_scores.values())
     assert max(p_scores, key=p_scores.get) == "get_student_count_in_phase"
+
+
+def test_get_model_prefixes():
+    q_bge, p_bge = get_model_prefixes("BAAI/bge-base-en-v1.5")
+    assert "Represent this sentence" in q_bge
+    assert p_bge == ""
+
+    q_e5, p_e5 = get_model_prefixes("intfloat/e5-base-v2")
+    assert q_e5 == "query: "
+    assert p_e5 == "passage: "
+
+    assert get_model_prefixes("all-MiniLM-L6-v2") == ("", "")
+    assert get_model_prefixes("ibm-granite/granite-embedding-english-r2") == ("", "")
 
 
 def test_embedding_scorer_range_and_contract():
