@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from agents.custom.query_parser import create_query_parser
 from agents.custom.scorers import (
     BM25ToolScorer,
     EnrichedEmbeddingScorer,
@@ -173,7 +174,7 @@ def test_bm25_scorer_range_ranking_and_zero_case():
     zero_scores = scorer.score("zzzzunlikelytokenxyz", tools)
     assert all(v == 0.0 for v in zero_scores.values())
 
-    # Functional wrapper + parsed_query support
+    # Functional wrapper + parsed_query support (field-weighted JSON fields)
     parsed = {
         "operation": "count",
         "target_output": ["students"],
@@ -182,6 +183,33 @@ def test_bm25_scorer_range_ranking_and_zero_case():
     p_scores = score_bm25("students in pre phase", tools, parsed_query=parsed)
     assert all(0.0 <= v <= 1.0 for v in p_scores.values())
     assert max(p_scores, key=p_scores.get) == "get_student_count_in_phase"
+
+    # Operation synonym boost + parsed-only mode
+    parsed_only_scorer = BM25ToolScorer(use_parsed_only=True)
+    po_scores = parsed_only_scorer.score(
+        "How many releases are tagged 1980s?",
+        tools,
+        parsed_query={
+            "operation": "count",
+            "target_output": ["tags"],
+            "params": [{"hint": "tag_pattern", "value": "1980s", "type": "str"}],
+        },
+    )
+    assert all(0.0 <= v <= 1.0 for v in po_scores.values())
+    assert max(po_scores, key=po_scores.get) == "get_count_tags_by_pattern"
+
+
+def test_integration_with_nello_rule_based_query_parser():
+    tools = _sample_tools()
+    qp = create_query_parser("rule_based")
+    query = "How many scenes are there in Act 5 of work ID 9?"
+    parsed = qp.parse(query)
+    assert isinstance(parsed, dict)
+
+    bm25_scores = score_bm25(query, tools, parsed_query=parsed)
+    assert set(bm25_scores.keys()) == {t["name"] for t in tools}
+    assert all(0.0 <= v <= 1.0 for v in bm25_scores.values())
+    assert max(bm25_scores, key=bm25_scores.get) == "get_scene_count"
 
 
 def test_get_model_prefixes():
@@ -206,12 +234,22 @@ def test_embedding_scorer_range_and_contract():
     assert all(0.0 <= v <= 1.0 for v in scores.values())
     assert max(scores, key=scores.get) == "get_count_tags_by_pattern"
 
-    # Functional wrapper with parsed_query
+    # Default EnrichedEmbeddingScorer keeps raw query clean (ignores parsed_query)
     parsed = {
         "operation": "count",
         "target_output": ["scenes"],
         "params": [{"hint": "work_id", "value": "9", "type": "int"}],
     }
-    p_scores = score_embedding("scenes in act 5 of work 9", tools, parsed_query=parsed)
+    raw_s = score_embedding("scenes in act 5 of work 9", tools, parsed_query=None)
+    same_s = score_embedding("scenes in act 5 of work 9", tools, parsed_query=parsed)
+    assert raw_s == same_s
+
+    # Explicit opt-in for A/B testing embedding + parsed_query
+    p_scores = score_embedding(
+        "scenes in act 5 of work 9",
+        tools,
+        parsed_query=parsed,
+        use_parsed_query=True,
+    )
     assert all(0.0 <= v <= 1.0 for v in p_scores.values())
     assert scorer.score("anything", []) == {}

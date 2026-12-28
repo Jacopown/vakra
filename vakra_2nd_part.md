@@ -298,15 +298,57 @@ Tutti gli esperimenti v2 vengono testati in isolamento uno alla volta su `dev_ab
   - **`R@20`: `92,63% → 94,95%`** (**+2,33%**, miss ridotti quasi di un terzo: da 114 a 78);
   - batte nettamente anche `ibm-granite/granite-embedding-english-r2` su tutte e 5 le metriche (`+3,56%` su R@5, `+2,52%` su R@10, `+1,29%` su R@20).
 
-### Riepilogo Progressione Complessiva (Baseline → v1 → v2 finale su `dev`, 1.546 query)
+### Riepilogo Progressione Complessiva (Baseline → v1 → v2 finale su `dev`, 32 domini, 1.546 query)
 
-| Versione | Scorer | R@5 | R@10 | R@20 | R@30 | R@50 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Baseline** | `ToolShortlister` (`MiniLM`, `name: desc`) | 75,81% | 86,03% | 92,63% | 95,08% | 97,54% |
-| **v1** | `EnrichedEmbeddingScorer` (`MiniLM`, testo full) | 75,87% | 85,90% | 92,69% | 95,41% | 97,22% |
-| **v2 (Exp 1)** | `EnrichedEmbeddingScorer` (`MiniLM`, testo pulito) | 76,20% | 86,61% | 92,04% | 95,47% | 97,61% |
-| **v2 (Exp 3b)** | **`EnrichedEmbeddingScorer` (`BAAI/bge-base-en-v1.5` + prefisso + testo pulito)** | **82,21%** *(+6,40%)* | **89,39%** *(+3,36%)* | **94,95%** *(+2,33%)* | **96,83%** *(+1,75%)* | **98,25%** *(+0,71%)* |
-| **v1** | `BM25ToolScorer` (no stem, boilerplate) | 66,36% | 76,46% | 86,42% | 90,10% | 94,83% |
-| **v2 (Exp 2b)** | **`BM25ToolScorer` (light stem + token puliti)** | 65,72% | **76,97%** *(+0,52%)* | **86,61%** *(+0,19%)* | **91,20%** *(+1,10%)* | **95,99%** *(+1,16%)* |
+| Versione | Scorer | Query Parser | R@5 | R@10 | R@20 | R@30 | R@50 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Baseline** | `ToolShortlister` (`MiniLM`, `name: desc`) | `none` | 75,81% | 86,03% | 92,63% | 95,08% | 97,54% |
+| **v1** | `EnrichedEmbeddingScorer` (`MiniLM`, testo full) | `none` | 75,87% | 85,90% | 92,69% | 95,41% | 97,22% |
+| **v2 (Exp 1)** | `EnrichedEmbeddingScorer` (`MiniLM`, testo pulito) | `none` | 76,20% | 86,61% | 92,04% | 95,47% | 97,61% |
+| **v2 (Exp 3b)** | `EnrichedEmbeddingScorer` (`BAAI/bge-base-en-v1.5` + prefisso) | `none` | 82,21% *(+6,40%)* | 89,39% *(+3,36%)* | 94,95% *(+2,33%)* | 96,83% *(+1,75%)* | 98,25% *(+0,71%)* |
+| **v2 (Exp 4c)** | **`EnrichedEmbeddingScorer` (`BAAI/bge-base-en-v1.5` + `parsed_query`)** | `rule_based` | **84,35%** *(+8,54%)* | **91,66%** *(+5,63%)* | **96,05%** *(+3,43%)* | **97,74%** *(+2,65%)* | **99,03%** *(+1,49%)* |
+| **v1** | `BM25ToolScorer` (no stem, boilerplate) | `none` | 66,36% | 76,46% | 86,42% | 90,10% | 94,83% |
+| **v2 (Exp 2b)** | `BM25ToolScorer` (light stem + token puliti) | `none` | 65,72% | 76,97% | 86,61% | 91,20% | 95,99% |
+| **v2 (Exp 4a)** | **`BM25ToolScorer` (light stem + JSON pesato + sinonimi SQL)** | `rule_based` | **71,93%** *(+5,56%)* | **81,82%** *(+5,37%)* | **90,17%** *(+3,75%)* | **93,79%** *(+3,69%)* | **97,35%** *(+2,52%)* |
+
+### Esperimento 4 — Integrazione Asimmetrica con `QueryParser` di Nello (BM25 pesato sui campi JSON vs Embedding su query naturale)
+- **Ipotesi:** dopo il merge di `dev` (`agents/custom/query_parser.py`), i due scorer hanno esigenze opposte rispetto a `parsed_query`:
+  - **BM25** soffre i sinonimi (*"How many"* ≠ `count`, *"highest"* ≠ `max`): combinare la query grezza con i campi strutturati del JSON **pesati per campo** (`w_query=1.0`, `w_operation=0.35` con sinonimi SQL, `w_target_output=0.35`, `w_param_hints=0.45`, `w_param_values=0.0`) dovrebbe alzare nettamente la Recall di BM25.
+  - **Embedding (`BAAI/bge-base-en-v1.5`)** lavora meglio sul linguaggio naturale pulito: manteniamo `use_parsed_query=False` di default e verifichiamo in A/B (`False` vs `True`) se incollare il JSON peggiora o aiuta.
+- **Modifiche applicate:**
+  - `agents/custom/scorers.py`:
+    - `BM25ToolScorer`: somma pesata per campi JSON (normalizzati in `[0, 1]` per campo + `max` sui sinonimi di `operation` per evitare doppio conteggio); fallback trasparente al BM25 puro se `parsed_query is None`.
+    - `EnrichedEmbeddingScorer`: aggiunto `use_parsed_query: bool = False` (default `False`, attivabile per test A/B).
+  - `scripts/eval_tool_recall.py`: aggiunti `--query-parser none|rule_based|hybrid|llm`, `--qp-cache`, `--use-parsed-query` e `--use-parsed-only`.
+  - `tests/unit/test_scorers.py`: aggiunti test per BM25 pesato, `use_parsed_only`, `use_parsed_query` e integrazione reale con `create_query_parser("rule_based")`.
+- **Risultati A/B su `dev_ablation` (6 domini, 222 query — con `RuleBasedQueryParser`, zero LLM):**
+
+| Configurazione | Query Parser | R@5 | R@10 | R@20 | R@30 | R@50 | Esito |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 v2 (Exp 2b) | `none` | 59,91% (`133`) | 73,42% (`163`) | 86,94% (`193`) | 89,19% (`198`) | 95,50% (`212`) | rif. |
+| **BM25 v2 — Exp 4a (query + JSON pesato)** | `rule_based` | **69,82%** (`155`) | **77,03%** (`171`) | **88,74%** (`197`) | **93,69%** (`208`) | **96,40%** (`214`) | **+9,91% R@5, +3,60% R@10, +1,80% R@20** (batte la baseline MiniLM!) |
+| BM25 v2 — Exp 4b (solo campi JSON pesati) | `rule_based` | 42,79% (`95`) | 53,60% (`119`) | 69,82% (`155`) | 80,63% (`179`) | 89,19% (`198`) | **SCARTATO** (perde contesto della query) |
+| `BGE-base` (Exp 3b, query naturale) | `none` | 77,48% (`172`) | 86,04% (`191`) | **91,89%** (`204`) | 95,05% (`211`) | 97,30% (`216`) | rif. |
+| **`BGE-base` — Exp 4c (`--use-parsed-query`)** | `rule_based` | **78,83%** (`175`) | **88,29%** (`196`) | **91,89%** (`204`) | **96,40%** (`214`) | **97,75%** (`217`) | **+1,35% R@5, +2,25% R@10** (**+16,22% R@5 vs Base!**) |
+
+- **Analisi A/B `dev_ablation`:**
+  1. **Exp 4a (BM25 + JSON pesato + sinonimi SQL)** fa un balzo enorme su tutte e 5 le metriche (**+9,91% R@5**, **+3,60% R@10**, **+1,80% R@20**, **+4,50% R@30**): un BM25 puramente lessicale (< 1 ms, zero reti neurali) supera ora la baseline neurale `MiniLM` su R@5 (`69,82%` vs `62,61%`), R@10 (`77,03%` vs `74,77%`) e R@20 (`88,74%` vs `85,59%`), con `music_tracker` R@30 = `100%` e `shakespeare` R@20 = `94,3%`.
+  2. **Exp 4b (solo campi JSON)** dimostra chiaramente che sostituire la query grezza fa crollare la Recall (`42,79%` R@5): il JSON funziona come **segnale additivo pesato**, non come rimpiazzo.
+  3. **Exp 4c (`BGE-base` + `parsed_query`)** smentisce positivamente la nostra cautela iniziale: anche `BGE-base` migliora su **tutte** le metriche (`R@5` `77,48% → 78,83%`, `R@10` `86,04% → 88,29%`, `food_inspection` R@10 = `100%`, `shakespeare` R@10 = `88,6%`, `music_tracker` R@20 = `84,2%`).
+
+- **Validazione su tutto `dev` (32 domini, 1.546 query — Exp 4a e Exp 4c):**
+
+| Configurazione | Query Parser | R@5 | R@10 | R@20 | R@30 | R@50 | Esito |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| BM25 v2 (Exp 2b) | `none` | 65,72% (`1016`) | 76,97% (`1190`) | 86,61% (`1339`) | 91,20% (`1410`) | 95,99% (`1484`) | rif. |
+| **BM25 v2 — Exp 4a (query + JSON pesato)** | `rule_based` | **71,93%** (`1112`) | **81,82%** (`1265`) | **90,17%** (`1394`) | **93,79%** (`1450`) | **97,35%** (`1505`) | **TENUTO** (+6,21% R@5, +4,85% R@10, +3,56% R@20 vs Exp 2b) |
+| `BGE-base` (Exp 3b, query naturale) | `none` | 82,21% (`1271`) | 89,39% (`1382`) | 94,95% (`1468`) | 96,83% (`1497`) | 98,25% (`1519`) | rif. |
+| **`BGE-base` — Exp 4c (`--use-parsed-query`)** | `rule_based` | **84,35%** (`1304`) | **91,66%** (`1417`) | **96,05%** (`1485`) | **97,74%** (`1511`) | **99,03%** (`1531`) | **VINCITORE ASSOLUTO** (+2,13% R@5 vs 3b, **+8,54% R@5 / +3,43% R@20 vs Baseline**) |
+
+- **Analisi finale Exp 4 su tutto `dev`:** entrambi gli scorer ottengono un salto **ampio, coerente e a costo zero** (0,058 ms/query con `RuleBasedQueryParser`, nessuna chiamata LLM!):
+  - **BM25 (`Exp 4a`)** guadagna **+96 query** su R@5 (`65,72% → 71,93%`), **+75** su R@10 (`81,82%`) e supera il **90% su R@20 (`90,17%`)**, con un miglioramento totale rispetto a BM25 v1 di **+5,56% R@5** e **+3,75% R@20**.
+  - **`BAAI/bge-base-en-v1.5` (`Exp 4c`)** smentisce l'ipotesi conservativa iniziale anche su tutte le 1.546 query: aggiungere i campi strutturati `parsed_query` alza **tutte e 5 le metriche** fino a **`84,35%` R@5** (**+132 query** sulla baseline!), **`91,66%` R@10**, **`96,05%` R@20** (shortlister miss quasi dimezzati: da `114` a `61`) e **`99,03%` R@50**.
+  - **Proposta per il team al sync:** promuovere come default in `EnrichedEmbeddingScorer` sia `model_name="BAAI/bge-base-en-v1.5"` sia `use_parsed_query=True` (che resta comunque un no-op trasparente quando `parsed_query is None`). Testare inoltre la stessa Exp 4a/4c con la cache `HybridQueryParser v3` (`output/cache_qp_qwen7b_v3.json`) appena condivisa da Nello.
+
 
 

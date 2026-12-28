@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from agents.components.tool_shortlister import ToolShortlister
+from agents.custom.query_parser import create_query_parser
 from agents.custom.scorers import BM25ToolScorer, EnrichedEmbeddingScorer
 from benchmark.mcp_client import create_client_and_connect, load_mcp_config
 
@@ -83,6 +84,29 @@ def _parse_args() -> argparse.Namespace:
         default=Path("configs/splits.json"),
         help="Path to splits JSON file.",
     )
+    parser.add_argument(
+        "--query-parser",
+        type=str,
+        choices=["none", "rule_based", "hybrid", "llm"],
+        default="none",
+        help="Optional Member 1 QueryParser backend (default: none).",
+    )
+    parser.add_argument(
+        "--qp-cache",
+        type=Path,
+        default=None,
+        help="Optional disk cache JSON for hybrid/llm QueryParser (e.g. output/cache_qp_qwen7b_v3.json).",
+    )
+    parser.add_argument(
+        "--use-parsed-query",
+        action="store_true",
+        help="Enable parsed_query inside EnrichedEmbeddingScorer (default: False, raw query only).",
+    )
+    parser.add_argument(
+        "--use-parsed-only",
+        action="store_true",
+        help="Score using ONLY parsed_query JSON fields (ablation mode).",
+    )
 
     return parser.parse_args()
 
@@ -96,9 +120,20 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
     if args.scorer == "baseline":
         shortlister = ToolShortlister(top_k=max(ks), model_name=args.model_name)
     elif args.scorer == "embedding_enriched":
-        scorer = EnrichedEmbeddingScorer(model_name=args.model_name)
+        scorer = EnrichedEmbeddingScorer(
+            model_name=args.model_name,
+            use_parsed_query=args.use_parsed_query,
+            use_parsed_only=args.use_parsed_only,
+        )
     elif args.scorer == "bm25":
-        scorer = BM25ToolScorer()
+        scorer = BM25ToolScorer(use_parsed_only=args.use_parsed_only)
+
+    query_parser = None
+    if args.query_parser != "none":
+        qp_kwargs: Dict[str, Any] = {}
+        if args.qp_cache is not None and args.query_parser in {"hybrid", "llm"}:
+            qp_kwargs["cache_path"] = args.qp_cache
+        query_parser = create_query_parser(args.query_parser, **qp_kwargs)
 
     gt_files = sorted(glob.glob(str(args.gt_dir / "*.json")))
     if args.domains:
@@ -120,6 +155,12 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
         if args.scorer != "bm25"
         else "bm25"
     )
+    if args.query_parser != "none":
+        scorer_label += f" + qp={args.query_parser}"
+        if args.use_parsed_only:
+            scorer_label += " [parsed_only]"
+        elif args.scorer == "embedding_enriched" and args.use_parsed_query:
+            scorer_label += " [emb+qp]"
     print(
         f"Evaluating Recall@{ks} using '{scorer_label}' "
         f"across {len(gt_files)} domain(s)..."
@@ -179,7 +220,12 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
                         ranked_names = []
                 else:
                     assert scorer is not None
-                    scores = scorer.score(turn["query"], tools)
+                    parsed_q = (
+                        query_parser.parse(turn["query"])
+                        if query_parser is not None
+                        else None
+                    )
+                    scores = scorer.score(turn["query"], tools, parsed_query=parsed_q)
                     ranked_names = [
                         name
                         for name, _ in sorted(
@@ -223,6 +269,9 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
         "scorer": args.scorer,
         "split": args.split,
         "model_name": args.model_name if args.scorer != "bm25" else None,
+        "query_parser": args.query_parser,
+        "use_parsed_query": args.use_parsed_query,
+        "use_parsed_only": args.use_parsed_only,
         "gt_dir": str(args.gt_dir),
         "ks": ks,
         "overall": overall,

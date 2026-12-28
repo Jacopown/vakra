@@ -367,6 +367,19 @@ def get_model_prefixes(model_name: str) -> tuple[str, str]:
     return ("", "")
 
 
+# Lexical synonyms for SQL-style operations extracted by Member 1's QueryParser.
+# Used by BM25ToolScorer so e.g. "How many..." (operation="count") matches
+# endpoint names like "get_count_..." even when "count" is absent from the raw query.
+_OPERATION_BM25_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "count": ("count", "total", "number"),
+    "avg": ("avg", "average", "mean"),
+    "sum": ("sum", "total"),
+    "max": ("max", "maximum", "top", "highest", "most", "largest", "longest"),
+    "min": ("min", "minimum", "lowest", "least", "smallest", "shortest"),
+    "list": ("list", "names", "details"),
+}
+
+
 class EnrichedEmbeddingScorer(BaseToolScorer):
     """Dense embedding scorer over enriched API representations."""
 
@@ -377,6 +390,7 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
         self,
         model_name: str = "all-MiniLM-L6-v2",
         normalization: str = "cosine",
+        use_parsed_query: bool = False,
         use_parsed_only: bool = False,
         query_prefix: str | None = None,
         passage_prefix: str | None = None,
@@ -385,6 +399,7 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
             raise ValueError("normalization must be 'cosine' or 'minmax'")
         self.model_name = model_name
         self.normalization = normalization
+        self.use_parsed_query = use_parsed_query or use_parsed_only
         self.use_parsed_only = use_parsed_only
         default_q_prefix, default_p_prefix = get_model_prefixes(model_name)
         self.query_prefix = default_q_prefix if query_prefix is None else query_prefix
@@ -428,7 +443,8 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
         self.fit(tools)
         assert self._tool_embs_normed is not None
 
-        q_text = build_query_text(query, parsed_query, self.use_parsed_only)
+        effective_parsed = parsed_query if self.use_parsed_query else None
+        q_text = build_query_text(query, effective_parsed, self.use_parsed_only)
         q_input = f"{self.query_prefix}{q_text}"
         q_emb = self.model.encode([q_input], convert_to_numpy=True)
         q_norm = np.linalg.norm(q_emb, axis=1, keepdims=True)
@@ -454,7 +470,7 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
 
 
 class BM25ToolScorer(BaseToolScorer):
-    """Lexical BM25 scorer with field boosting & light stemming, normalized in [0, 1]."""
+    """Lexical BM25 scorer with light stemming & field-weighted parsed_query support."""
 
     def __init__(
         self,
@@ -465,6 +481,11 @@ class BM25ToolScorer(BaseToolScorer):
         name_weight: int = 1,
         param_weight: int = 1,
         use_parsed_only: bool = False,
+        w_query: float = 1.0,
+        w_operation: float = 0.35,
+        w_target_output: float = 0.35,
+        w_param_hints: float = 0.45,
+        w_param_values: float = 0.0,
     ) -> None:
         self.k1 = k1
         self.b = b
@@ -473,6 +494,11 @@ class BM25ToolScorer(BaseToolScorer):
         self.name_weight = max(1, name_weight)
         self.param_weight = max(1, param_weight)
         self.use_parsed_only = use_parsed_only
+        self.w_query = max(0.0, w_query)
+        self.w_operation = max(0.0, w_operation)
+        self.w_target_output = max(0.0, w_target_output)
+        self.w_param_hints = max(0.0, w_param_hints)
+        self.w_param_values = max(0.0, w_param_values)
 
         self._cache_key: tuple[tuple[str, str], ...] | None = None
         self._tool_names: list[str] = []
@@ -509,6 +535,30 @@ class BM25ToolScorer(BaseToolScorer):
 
         return tokens
 
+    def _normalized_bm25_vec(self, tokens: list[str]) -> np.ndarray:
+        """Compute BM25 scores for a token list, clipped >= 0 and scaled to [0, 1]."""
+        assert self._bm25 is not None
+        n_tools = len(self._tool_names)
+        if not tokens:
+            return np.zeros(n_tools, dtype=float)
+        raw = np.asarray(self._bm25.get_scores(tokens), dtype=float)
+        clipped = np.maximum(raw, 0.0)
+        max_s = float(np.max(clipped))
+        return clipped / max_s if max_s > 0.0 else np.zeros(n_tools, dtype=float)
+
+    def _operation_bm25_vec(self, operation: str) -> np.ndarray:
+        """Score operation synonyms via elementwise max so verbose summaries don't double-count."""
+        n_tools = len(self._tool_names)
+        synonyms = _OPERATION_BM25_SYNONYMS.get(operation.lower())
+        if not synonyms:
+            return np.zeros(n_tools, dtype=float)
+        best = np.zeros(n_tools, dtype=float)
+        for word in synonyms:
+            toks = self._tokenize(word)
+            if toks:
+                best = np.maximum(best, self._normalized_bm25_vec(toks))
+        return best
+
     def fit(self, tools: list[Any]) -> None:
         if not tools:
             self._cache_key = ()
@@ -537,20 +587,67 @@ class BM25ToolScorer(BaseToolScorer):
         self.fit(tools)
         assert self._bm25 is not None
 
-        q_text = build_query_text(query, parsed_query, self.use_parsed_only)
-        q_tokens = self._tokenize(q_text)
-        if not q_tokens:
-            return {name: 0.0 for name in self._tool_names}
+        n_tools = len(self._tool_names)
 
-        raw_scores = np.asarray(self._bm25.get_scores(q_tokens), dtype=float)
-        # Clip rare negative BM25 IDF values to 0.0 before scaling to [0, 1]
-        clipped = np.maximum(raw_scores, 0.0)
-        max_s = float(np.max(clipped))
+        # Fast path: no parsed_query -> pure BM25 over raw query
+        if not parsed_query:
+            normed = self._normalized_bm25_vec(self._tokenize(query))
+            return {
+                name: float(val)
+                for name, val in zip(self._tool_names, normed)
+            }
 
+        combined = np.zeros(n_tools, dtype=float)
+
+        # 1. Raw natural-language query
+        if not self.use_parsed_only and self.w_query > 0.0:
+            combined += self.w_query * self._normalized_bm25_vec(self._tokenize(query))
+
+        # 2. Structured operation (with SQL lexical synonyms)
+        op = parsed_query.get("operation")
+        if self.w_operation > 0.0 and isinstance(op, str) and op.strip():
+            combined += self.w_operation * self._operation_bm25_vec(op.strip())
+
+        # 3. Structured target_output
+        target_output = parsed_query.get("target_output") or []
+        if self.w_target_output > 0.0 and target_output:
+            target_text = (
+                " ".join(str(x) for x in target_output)
+                if isinstance(target_output, list)
+                else str(target_output)
+            )
+            combined += self.w_target_output * self._normalized_bm25_vec(
+                self._tokenize(target_text)
+            )
+
+        # 4. Structured params (hints weighted higher; values optional)
+        params = parsed_query.get("params") or []
+        if isinstance(params, list) and params:
+            if self.w_param_hints > 0.0:
+                hint_text = " ".join(
+                    humanize_identifier(str(p.get("hint") or ""))
+                    for p in params
+                    if isinstance(p, dict) and p.get("hint")
+                )
+                combined += self.w_param_hints * self._normalized_bm25_vec(
+                    self._tokenize(hint_text)
+                )
+            if self.w_param_values > 0.0:
+                val_text = " ".join(
+                    str(p.get("value"))
+                    for p in params
+                    if isinstance(p, dict) and p.get("value") is not None
+                )
+                combined += self.w_param_values * self._normalized_bm25_vec(
+                    self._tokenize(val_text)
+                )
+
+        max_s = float(np.max(combined))
         if max_s <= 0.0:
-            normed = np.zeros_like(clipped, dtype=float)
+            # Fallback to raw query if JSON fields had zero lexical matches
+            normed = self._normalized_bm25_vec(self._tokenize(query))
         else:
-            normed = clipped / max_s
+            normed = combined / max_s
 
         return {
             name: float(val)
@@ -562,7 +659,7 @@ class BM25ToolScorer(BaseToolScorer):
 # Module-level cached wrappers matching the team's functional contract
 # ---------------------------------------------------------------------------
 
-_EMBEDDING_SCORERS: dict[tuple[str, str], EnrichedEmbeddingScorer] = {}
+_EMBEDDING_SCORERS: dict[tuple[str, str, bool], EnrichedEmbeddingScorer] = {}
 _BM25_SCORER: BM25ToolScorer | None = None
 
 
@@ -573,13 +670,15 @@ def score_embedding(
     *,
     model_name: str = "all-MiniLM-L6-v2",
     normalization: str = "cosine",
+    use_parsed_query: bool = False,
 ) -> dict[str, float]:
     """Score tools with EnrichedEmbeddingScorer (cached per model & catalog)."""
-    key = (model_name, normalization)
+    key = (model_name, normalization, use_parsed_query)
     if key not in _EMBEDDING_SCORERS:
         _EMBEDDING_SCORERS[key] = EnrichedEmbeddingScorer(
             model_name=model_name,
             normalization=normalization,
+            use_parsed_query=use_parsed_query,
         )
     return _EMBEDDING_SCORERS[key].score(query, tools, parsed_query=parsed_query)
 
