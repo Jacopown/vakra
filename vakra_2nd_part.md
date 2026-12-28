@@ -206,3 +206,29 @@ Report salvati in `output/` sugli split ufficiali di `configs/splits.json` (senz
 
 ### Da completare
 - [x] Commit pulito su `feat/enriched-scorers` e Pull Request verso `dev` per l'integrazione in `hybrid_shortlister.py` (Matilde).
+
+---
+
+## 7. Log Esperimenti v2 (`feat/scorers-v2`)
+
+Tutti gli esperimenti v2 vengono testati in isolamento uno alla volta su `dev_ablation` (6 domini, 222 query) e validati su `dev` (32 domini, 1.546 query), senza mai toccare `holdout`. L'interfaccia pubblica (`score(query, tools, parsed_query=None) -> dict[str, float]`) resta invariata per non rompere l'integrazione con Matilde.
+
+### Esperimento 1 — Testo dedicato e pulito per gli Embedding (`build_embedding_tool_text`)
+- **Ipotesi:** in v1, `build_enriched_tool_text` inseriva boilerplate identico su tutti i tool (`Parameters:`, `[string, required]`, `Parameters: none`) e duplicava sia il nome API sia i nomi dei parametri (raw + humanized). Su encoder compatti come `all-MiniLM-L6-v2` (256 token max, mean pooling), questo rumore riduce il contrasto tra API simili.
+- **Modifica applicata (`agents/custom/scorers.py`):**
+  - Introdotta `build_embedding_tool_text(tool)` usata da `EnrichedEmbeddingScorer` (mentre `BM25ToolScorer` mantiene `build_enriched_tool_text`):
+    - formato naturale: `<human_name>: <description>. Inputs: <param_desc_deduplicato>, ...`
+    - rimossi duplicati `snake_case` tra parentesi, `[type, required]` e `Parameters: none`;
+    - deduplicazione automatica del nome parametro quando le sue parole sono già contenute nella descrizione (es. `work_id` + `"ID of the work"` → `"ID of the work"`).
+- **Risultati ottenuti (`output/recall_dev_ablation_v2_exp1.json`, `output/recall_dev_v2_exp1.json`):**
+
+| Split | Configurazione (`all-MiniLM-L6-v2`) | R@5 | R@10 | R@20 | R@30 | R@50 | Esito |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dev_ablation` (222) | Baseline (`name: desc`) | 62,61% (`139`) | 74,77% (`166`) | **85,59%** (`190`) | 90,54% (`201`) | **96,85%** (`215`) | rif. |
+| `dev_ablation` (222) | v1 (`build_enriched_tool_text`) | **64,86%** (`144`) | 75,23% (`167`) | **85,59%** (`190`) | **91,44%** (`203`) | 95,95% (`213`) | rif. |
+| `dev_ablation` (222) | **v2 — Exp 1 (`build_embedding_tool_text`)** | 63,96% (`142`) | **76,13%** (`169`) | 84,23% (`187`) | 90,99% (`202`) | 95,95% (`213`) | +0,90% R@10 vs v1 |
+| `dev` (1.546) | Baseline (`name: desc`) | 75,81% (`1172`) | 86,03% (`1330`) | 92,63% (`1432`) | 95,08% (`1470`) | 97,54% (`1508`) | rif. |
+| `dev` (1.546) | v1 (`build_enriched_tool_text`) | 75,87% (`1173`) | 85,90% (`1328`) | **92,69%** (`1433`) | 95,41% (`1475`) | 97,22% (`1503`) | rif. |
+| `dev` (1.546) | **v2 — Exp 1 (`build_embedding_tool_text`)** | **76,20%** (`1178`) | **86,61%** (`1339`) | 92,04% (`1423`) | **95,47%** (`1476`) | **97,61%** (`1509`) | **TENUTO** (+0,33% R@5, +0,71% R@10 vs v1) |
+
+- **Analisi Exp 1:** togliere il boilerplate migliora nettamente il ranking in cima su tutto `dev` (`R@5`: `75,87% → 76,20%`, `R@10`: `85,90% → 86,61%`, nuovo massimo assoluto anche su `R@30` e `R@50`), con un leggero trade-off solo su `R@20` (`-0,65%`). Su `dev_ablation` `R@10` sale a `76,13%` (`+1,35%` sulla baseline, recuperando `food_inspection` al `95,7%` e `shakespeare` `+5,7%` su `R@5`). Poiché l'Adaptive Top-K di Matilde beneficia soprattutto di `R@5` e `R@10` alte, la modifica viene **mantenuta**. Il guadagno contenuto con `all-MiniLM-L6-v2` conferma inoltre che siamo vicini al limite di capacità di questo modello (22M parametri): il prossimo salto sugli embedding arriverà da modelli retrieval dedicati (Exp 3).

@@ -180,6 +180,52 @@ def build_enriched_tool_text(tool: Any) -> str:
     return " | ".join(parts)
 
 
+def build_embedding_tool_text(tool: Any) -> str:
+    """Build a compact, natural-language API representation for dense embeddings.
+
+    Unlike ``build_enriched_tool_text`` (kept full for BM25/schema inspection),
+    this omits repeated boilerplate (raw snake_case duplicates, ``[type, required]``,
+    ``Parameters: none``) and deduplicates parameter names already covered by their
+    description so small encoders (e.g. MiniLM 256-token window) preserve contrast.
+    """
+    name = get_tool_name(tool)
+    human_name = humanize_identifier(name)
+    description = get_tool_description(tool).strip()
+    schema = extract_tool_schema(tool)
+    properties = schema["properties"]
+
+    text = f"{human_name}: {description}" if description else human_name
+
+    if properties:
+        param_chunks: list[str] = []
+        for pname, pinfo in properties.items():
+            human_pname = humanize_identifier(pname)
+            desc = pinfo["description"]
+            enum_vals = pinfo.get("enum")
+
+            if desc:
+                desc_words = set(re.findall(r"[a-z0-9]+", desc.lower()))
+                name_words = [
+                    w for w in re.findall(r"[a-z0-9]+", human_pname.lower())
+                    if w not in _BM25_STOPWORDS
+                ]
+                if name_words and all(w in desc_words for w in name_words):
+                    chunk = desc
+                else:
+                    chunk = f"{human_pname} ({desc})"
+            else:
+                chunk = human_pname
+
+            if enum_vals:
+                chunk += f" [{', '.join(str(v) for v in enum_vals)}]"
+            param_chunks.append(chunk)
+
+        sep = " " if text.endswith((".", "!", "?")) else ". "
+        text = f"{text}{sep}Inputs: {', '.join(param_chunks)}."
+
+    return text
+
+
 def build_query_text(
     query: str,
     parsed_query: dict[str, Any] | None = None,
@@ -239,13 +285,18 @@ class BaseToolScorer(ABC):
     ) -> dict[str, float]:
         """Return ``{tool_name: score}`` normalized in ``[0.0, 1.0]``."""
 
-    @staticmethod
-    def _catalog_key(tools: list[Any]) -> tuple[tuple[str, str], ...]:
-        return tuple((get_tool_name(t), build_enriched_tool_text(t)) for t in tools)
+    def _tool_text(self, tool: Any) -> str:
+        return build_enriched_tool_text(tool)
+
+    def _catalog_key(self, tools: list[Any]) -> tuple[tuple[str, str], ...]:
+        return tuple((get_tool_name(t), self._tool_text(t)) for t in tools)
 
 
 class EnrichedEmbeddingScorer(BaseToolScorer):
     """Dense embedding scorer over enriched API representations."""
+
+    def _tool_text(self, tool: Any) -> str:
+        return build_embedding_tool_text(tool)
 
     def __init__(
         self,

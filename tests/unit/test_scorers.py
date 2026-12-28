@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from agents.custom.scorers import (
     BM25ToolScorer,
     EnrichedEmbeddingScorer,
+    build_embedding_tool_text,
     build_enriched_tool_text,
     extract_tool_schema,
     score_bm25,
@@ -124,6 +125,22 @@ def test_build_enriched_tool_text_includes_params_and_required():
     assert "work_id" in text
     assert "integer, required" in text
     assert "Act number" in text
+
+
+def test_build_embedding_tool_text_is_clean_and_deduplicated():
+    text = build_embedding_tool_text(_sample_tools()[1])
+    assert "get scene count" in text
+    assert "ID of the work" in text
+    assert "Act number" in text
+    # No repeated boilerplate or raw snake_case duplicates
+    assert "get_scene_count" not in text
+    assert "required" not in text
+    assert "work_id" not in text
+
+    no_param_tool = {"name": "get_all_teams", "description": "List all teams."}
+    no_param_text = build_embedding_tool_text(no_param_tool)
+    assert "Inputs:" not in no_param_text
+    assert "Parameters: none" not in no_param_text
 
 
 def test_bm25_scorer_range_ranking_and_zero_case():
