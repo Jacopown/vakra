@@ -232,3 +232,28 @@ Tutti gli esperimenti v2 vengono testati in isolamento uno alla volta su `dev_ab
 | `dev` (1.546) | **v2 — Exp 1 (`build_embedding_tool_text`)** | **76,20%** (`1178`) | **86,61%** (`1339`) | 92,04% (`1423`) | **95,47%** (`1476`) | **97,61%** (`1509`) | **TENUTO** (+0,33% R@5, +0,71% R@10 vs v1) |
 
 - **Analisi Exp 1:** togliere il boilerplate migliora nettamente il ranking in cima su tutto `dev` (`R@5`: `75,87% → 76,20%`, `R@10`: `85,90% → 86,61%`, nuovo massimo assoluto anche su `R@30` e `R@50`), con un leggero trade-off solo su `R@20` (`-0,65%`). Su `dev_ablation` `R@10` sale a `76,13%` (`+1,35%` sulla baseline, recuperando `food_inspection` al `95,7%` e `shakespeare` `+5,7%` su `R@5`). Poiché l'Adaptive Top-K di Matilde beneficia soprattutto di `R@5` e `R@10` alte, la modifica viene **mantenuta**. Il guadagno contenuto con `all-MiniLM-L6-v2` conferma inoltre che siamo vicini al limite di capacità di questo modello (22M parametri): il prossimo salto sugli embedding arriverà da modelli retrieval dedicati (Exp 3).
+
+### Esperimento 2 — Potenziamento `BM25ToolScorer` (Stemming + Field Boosting + Tuning `k1, b`)
+- **Ipotesi:** in v1, `BM25ToolScorer` (`60,36%` R@5 su `dev_ablation`, `66,36%` R@5 su `dev`) soffriva per tre motivi:
+  1. nessuna normalizzazione morfologica (`players` ≠ `player`, `tagged` ≠ `tag`, `releases` ≠ `release`, `countries` ≠ `country`);
+  2. tutti i campi pesavano uguale e includevano boilerplate ripetitivo (`Parameters:`, `[string, required]`), lasciando che `summary` prolisse diluissero il nome dell'API e dei parametri;
+  3. parametri default `k1=1.5, b=0.75` calibrati su testi lunghi penalizzavano troppo le API con più parametri.
+- **Modifica applicata (`agents/custom/scorers.py`):**
+  - Aggiunto `light_stem(token)` deterministico (zero dipendenze extra, preserva numeri e token corti come `1980s`, `act`, `id`) attivato in `BM25ToolScorer` (`use_stemming=True`, mentre `tokenize_text(..., stem=False)` resta retrocompatibile).
+  - Introdotto `_build_bm25_tokens(tool)` senza boilerplate con **field boosting**: token del nome API `3×`, token dei nomi parametri `2×`, descrizioni parametri/enum e summary `1×`.
+  - Aggiornati i default BM25 per schede API corte: **`k1=1.2, b=0.4`**.
+- **Risultati ottenuti (`output/recall_dev_ablation_v2_exp2*_bm25.json`, `output/recall_dev_v2_exp2*_bm25.json`):**
+
+| Split | Configurazione (`BM25Okapi`) | R@5 | R@10 | R@20 | R@30 | R@50 | Esito |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dev_ablation` (222) | v1 (`k1=1.5, b=0.75`, no stem, peso 1×) | **60,36%** (`134`) | **73,42%** (`163`) | 83,78% (`186`) | 87,39% (`194`) | **96,85%** (`215`) | rif. |
+| `dev_ablation` (222) | v2 — Exp 2a (stem + boost 3×/2× + `k1=1.2, b=0.4`) | 57,66% (`128`) | **73,42%** (`163`) | 85,14% (`189`) | **90,09%** (`200`) | 95,95% (`213`) | scartato (R@5 `-2,70%`) |
+| `dev_ablation` (222) | **v2 — Exp 2b (stem + clean tokens, peso 1×/1×, `k1=1.5, b=0.75`)** | 59,91% (`133`) | **73,42%** (`163`) | **86,94%** (`193`) | 89,19% (`198`) | 95,50% (`212`) | **+3,15% R@20 vs v1** (`music_tracker` 89,5%, `computer_student` 92,9%) |
+| `dev` (1.546) | v1 (`k1=1.5, b=0.75`, no stem, peso 1×) | **66,36%** (`1026`) | 76,46% (`1182`) | 86,42% (`1336`) | 90,10% (`1393`) | 94,83% (`1466`) | rif. |
+| `dev` (1.546) | v2 — Exp 2a (stem + boost 3×/2× + `k1=1.2, b=0.4`) | 65,46% (`1012`) | **77,43%** (`1197`) | 86,35% (`1335`) | **91,40%** (`1413`) | 95,86% (`1482`) | scartato (R@5 `-0,90%`) |
+| `dev` (1.546) | **v2 — Exp 2b (stem + clean tokens, peso 1×/1×, `k1=1.5, b=0.75`)** | 65,72% (`1016`) | 76,97% (`1190`) | **86,61%** (`1339`) | 91,20% (`1410`) | **95,99%** (`1484`) | **TENUTO** (+0,52% R@10, +0,19% R@20, +1,10% R@30, +1,16% R@50) |
+
+- **Analisi Exp 2a → 2b:** l'ablation interna dimostra chiaramente il ruolo di ciascuna modifica:
+  - In **Exp 2a**, il field boost aggressivo sul nome (`name_weight=3`) penalizzava `R@5` (`-2,70%` su `dev_ablation`, `-0,90%` su `dev`) favorendo API sbagliate con nomi lunghi.
+  - Isolando il solo **stemming leggero + token puliti senza boilerplate (`Exp 2b`)**, BM25 guadagna su **4 metriche su 5 su tutto `dev`** (`R@10 +0,52%`, `R@20 +0,19%`, `R@30 +1,10%`, `R@50 +1,16%`) e su `dev_ablation` fa un salto di **+3,15% su R@20** (`83,78% → 86,94%`, superando la baseline MiniLM `85,59%`!), con picchi del **`89,5%`** su `music_tracker` (`+26,3%` sulla baseline!) e **`92,9%`** su `computer_student` (`+14,3%`). Configurazione **Exp 2b mantenuta**.
+

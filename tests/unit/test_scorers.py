@@ -11,6 +11,7 @@ from agents.custom.scorers import (
     build_embedding_tool_text,
     build_enriched_tool_text,
     extract_tool_schema,
+    light_stem,
     score_bm25,
     score_embedding,
     tokenize_text,
@@ -117,6 +118,21 @@ def test_tokenize_snake_and_camel_case():
     assert "pre" in tokens
     assert "quals" in tokens
     assert "1980s" in tokens
+
+
+def test_light_stem_aligns_plurals_and_inflections():
+    assert light_stem("players") == light_stem("player")
+    assert light_stem("coaches") == light_stem("coach")
+    assert light_stem("tagged") == light_stem("tag")
+    assert light_stem("tags") == light_stem("tag")
+    assert light_stem("releases") == light_stem("released") == light_stem("release")
+    assert light_stem("countries") == light_stem("country")
+    assert light_stem("movies") == light_stem("movie")
+    assert light_stem("winning") == light_stem("win")
+    # Short words and numbers stay intact
+    assert light_stem("1980s") == "1980s"
+    assert light_stem("act") == "act"
+    assert light_stem("id") == "id"
 
 
 def test_build_enriched_tool_text_includes_params_and_required():

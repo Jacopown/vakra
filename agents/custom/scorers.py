@@ -132,14 +132,74 @@ def humanize_identifier(identifier: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def tokenize_text(text: str, remove_stopwords: bool = True) -> list[str]:
+_VOWELS = frozenset("aeiou")
+_DOUBLE_CONSONANTS = frozenset("bdfgmnprt")
+
+
+def light_stem(token: str) -> str:
+    """Lightweight, deterministic English stemmer for lexical API matching.
+
+    Normalizes common plurals and verb inflections (e.g. ``players`` -> ``player``,
+    ``tagged`` -> ``tag``, ``releases``/``released`` -> ``releas``,
+    ``countries``/``country`` -> ``countri``, ``movies``/``movie`` -> ``movi``)
+    while leaving short identifiers and alphanumeric tokens (``1980s``, ``id``,
+    ``act``, ``pos``) untouched.
+    """
+    if len(token) <= 3 or any(ch.isdigit() for ch in token):
+        return token
+
+    w = token
+    # 1. Plurals
+    if w.endswith("sses"):
+        w = w[:-2]
+    elif w.endswith("ies") and len(w) > 4:
+        w = w[:-3] + "i"
+    elif w.endswith(("ches", "shes", "xes", "zes")) and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+
+    # 2. Verb inflections (-ing / -ed) when remaining stem has >= 3 chars & vowel
+    if w.endswith("ing") and len(w) > 5:
+        stem = w[:-3]
+        if any(ch in _VOWELS for ch in stem):
+            if len(stem) >= 2 and stem[-1] == stem[-2] and stem[-1] in _DOUBLE_CONSONANTS:
+                stem = stem[:-1]
+            w = stem
+    elif w.endswith("ed") and len(w) > 4:
+        stem = w[:-2]
+        if any(ch in _VOWELS for ch in stem):
+            if len(stem) >= 2 and stem[-1] == stem[-2] and stem[-1] in _DOUBLE_CONSONANTS:
+                stem = stem[:-1]
+            w = stem
+
+    # 3. Harmonize singular -ie / consonant-y with -ies -> -i
+    if w.endswith("ie") and len(w) > 4:
+        w = w[:-1]
+    elif w.endswith("y") and len(w) > 4 and w[-2] not in _VOWELS:
+        w = w[:-1] + "i"
+
+    # 4. Drop silent trailing 'e' on longer words (release/released/releasing -> releas)
+    if w.endswith("e") and len(w) > 4 and w[-2] not in _VOWELS:
+        w = w[:-1]
+
+    return w
+
+
+def tokenize_text(
+    text: str,
+    remove_stopwords: bool = True,
+    stem: bool = False,
+) -> list[str]:
     """Tokenize text cleanly for BM25 (splitting snake_case and camelCase)."""
     expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     expanded = expanded.replace("_", " ")
     tokens = re.findall(r"[a-z0-9]+", expanded.lower())
     if remove_stopwords:
         filtered = [tok for tok in tokens if tok not in _BM25_STOPWORDS]
-        return filtered if filtered else tokens
+        tokens = filtered if filtered else tokens
+    if stem:
+        tokens = [light_stem(tok) for tok in tokens]
     return tokens
 
 
@@ -371,23 +431,60 @@ class EnrichedEmbeddingScorer(BaseToolScorer):
 
 
 class BM25ToolScorer(BaseToolScorer):
-    """Lexical BM25 scorer over enriched API representations, normalized in [0, 1]."""
+    """Lexical BM25 scorer with field boosting & light stemming, normalized in [0, 1]."""
 
     def __init__(
         self,
         k1: float = 1.5,
         b: float = 0.75,
         remove_stopwords: bool = True,
+        use_stemming: bool = True,
+        name_weight: int = 1,
+        param_weight: int = 1,
         use_parsed_only: bool = False,
     ) -> None:
         self.k1 = k1
         self.b = b
         self.remove_stopwords = remove_stopwords
+        self.use_stemming = use_stemming
+        self.name_weight = max(1, name_weight)
+        self.param_weight = max(1, param_weight)
         self.use_parsed_only = use_parsed_only
 
         self._cache_key: tuple[tuple[str, str], ...] | None = None
         self._tool_names: list[str] = []
         self._bm25: BM25Okapi | None = None
+
+    def _tokenize(self, text: str) -> list[str]:
+        return tokenize_text(
+            text,
+            remove_stopwords=self.remove_stopwords,
+            stem=self.use_stemming,
+        )
+
+    def _build_bm25_tokens(self, tool: Any) -> list[str]:
+        """Build field-weighted BM25 document tokens without schema boilerplate."""
+        tokens: list[str] = []
+
+        name = get_tool_name(tool)
+        if name:
+            name_toks = self._tokenize(humanize_identifier(name))
+            tokens.extend(name_toks * self.name_weight)
+
+        schema = extract_tool_schema(tool)
+        for pname, pinfo in schema["properties"].items():
+            pname_toks = self._tokenize(humanize_identifier(pname))
+            tokens.extend(pname_toks * self.param_weight)
+            if pinfo["description"]:
+                tokens.extend(self._tokenize(pinfo["description"]))
+            for val in pinfo.get("enum", []):
+                tokens.extend(self._tokenize(str(val)))
+
+        description = get_tool_description(tool).strip()
+        if description:
+            tokens.extend(self._tokenize(description))
+
+        return tokens
 
     def fit(self, tools: list[Any]) -> None:
         if not tools:
@@ -402,10 +499,7 @@ class BM25ToolScorer(BaseToolScorer):
 
         self._cache_key = key
         self._tool_names = [name for name, _ in key]
-        corpus = [
-            tokenize_text(text, remove_stopwords=self.remove_stopwords)
-            for _, text in key
-        ]
+        corpus = [self._build_bm25_tokens(tool) for tool in tools]
         self._bm25 = BM25Okapi(corpus, k1=self.k1, b=self.b)
 
     def score(
@@ -421,7 +515,7 @@ class BM25ToolScorer(BaseToolScorer):
         assert self._bm25 is not None
 
         q_text = build_query_text(query, parsed_query, self.use_parsed_only)
-        q_tokens = tokenize_text(q_text, remove_stopwords=self.remove_stopwords)
+        q_tokens = self._tokenize(q_text)
         if not q_tokens:
             return {name: 0.0 for name in self._tool_names}
 
