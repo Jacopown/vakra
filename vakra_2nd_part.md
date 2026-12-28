@@ -205,4 +205,4 @@ Report salvati in `output/` sugli split ufficiali di `configs/splits.json` (senz
 - [x] Aggiunto diagramma grafico dell'architettura (`docs/task2_architecture.svg`).
 
 ### Da completare
-- [ ] Commit pulito su `feat/enriched-scorers` e Pull Request verso `dev` per l'integrazione in `hybrid_shortlister.py` (Matilde).
+- [x] Commit pulito su `feat/enriched-scorers` e Pull Request verso `dev` per l'integrazione in `hybrid_shortlister.py` (Matilde).
