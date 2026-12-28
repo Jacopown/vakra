@@ -1,6 +1,27 @@
-"""Custom modular components for VAKRA Task 2 agent."""
+"""Custom modular components for VAKRA Task 2."""
 
-from .scorers import (
+from agents.custom.query_parser import (
+    EmptyQueryParser,
+    HybridQueryParser,
+    INTEGRATION_MODES,
+    IntegrationMode,
+    LLMQueryParser,
+    NullQueryParser,
+    OperationType,
+    ParamType,
+    ParsedParam,
+    ParsedQuery,
+    QueryParser,
+    RuleBasedQueryParser,
+    apply_parsed_query_rerank,
+    create_query_parser,
+    extract_tool_schema_info,
+    format_parsed_query_for_prompt,
+    infer_tool_operations,
+    score_tools_with_parsed_query,
+    score_tools_with_parsed_query_detailed,
+)
+from agents.custom.scorers import (
     BM25ToolScorer,
     BaseToolScorer,
     EnrichedEmbeddingScorer,
@@ -15,6 +36,27 @@ from .scorers import (
 )
 
 __all__ = [
+    # Member 1 — Query Parser (Nello)
+    "EmptyQueryParser",
+    "HybridQueryParser",
+    "INTEGRATION_MODES",
+    "IntegrationMode",
+    "LLMQueryParser",
+    "NullQueryParser",
+    "OperationType",
+    "ParamType",
+    "ParsedParam",
+    "ParsedQuery",
+    "QueryParser",
+    "RuleBasedQueryParser",
+    "apply_parsed_query_rerank",
+    "create_query_parser",
+    "extract_tool_schema_info",
+    "format_parsed_query_for_prompt",
+    "infer_tool_operations",
+    "score_tools_with_parsed_query",
+    "score_tools_with_parsed_query_detailed",
+    # Member 2 — Enriched Scorers (Riccardo)
     "BaseToolScorer",
     "EnrichedEmbeddingScorer",
     "BM25ToolScorer",
