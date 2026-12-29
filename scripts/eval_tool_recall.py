@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any, Dict
 
 from agents.components.tool_shortlister import ToolShortlister
+from agents.custom.query_parser import create_query_parser
+from agents.custom.scorers import BM25ToolScorer, EnrichedEmbeddingScorer
 from benchmark.mcp_client import create_client_and_connect, load_mcp_config
 
 
@@ -61,17 +63,85 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Optional path to save per-domain and overall results as JSON.",
     )
+
+    parser.add_argument(
+        "--scorer",
+        type=str,
+        choices=["baseline", "embedding_enriched", "bm25"],
+        default="baseline",
+        help="Scorer to evaluate (default: baseline).",
+    )
+    parser.add_argument(
+        "--split",
+        type=str,
+        choices=["dev_ablation", "dev", "all"],
+        default=None,
+        help="Optional split from configs/splits.json (ignored if --domains is set).",
+    )
+    parser.add_argument(
+        "--splits-file",
+        type=Path,
+        default=Path("configs/splits.json"),
+        help="Path to splits JSON file.",
+    )
+    parser.add_argument(
+        "--query-parser",
+        type=str,
+        choices=["none", "rule_based", "hybrid", "llm"],
+        default="none",
+        help="Optional Member 1 QueryParser backend (default: none).",
+    )
+    parser.add_argument(
+        "--qp-cache",
+        type=Path,
+        default=None,
+        help="Optional disk cache JSON for hybrid/llm QueryParser (e.g. output/cache_qp_qwen7b_v3.json).",
+    )
+    parser.add_argument(
+        "--use-parsed-query",
+        action="store_true",
+        help="Enable parsed_query inside EnrichedEmbeddingScorer (default: False, raw query only).",
+    )
+    parser.add_argument(
+        "--use-parsed-only",
+        action="store_true",
+        help="Score using ONLY parsed_query JSON fields (ablation mode).",
+    )
+
     return parser.parse_args()
 
 
 async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
     ks = sorted(set(args.ks))
     cfg = load_mcp_config(str(args.mcp_config))[2]
-    shortlister = ToolShortlister(top_k=max(ks), model_name=args.model_name)
+
+    shortlister = None
+    scorer = None
+    if args.scorer == "baseline":
+        shortlister = ToolShortlister(top_k=max(ks), model_name=args.model_name)
+    elif args.scorer == "embedding_enriched":
+        scorer = EnrichedEmbeddingScorer(
+            model_name=args.model_name,
+            use_parsed_query=args.use_parsed_query,
+            use_parsed_only=args.use_parsed_only,
+        )
+    elif args.scorer == "bm25":
+        scorer = BM25ToolScorer(use_parsed_only=args.use_parsed_only)
+
+    query_parser = None
+    if args.query_parser != "none":
+        qp_kwargs: Dict[str, Any] = {}
+        if args.qp_cache is not None and args.query_parser in {"hybrid", "llm"}:
+            qp_kwargs["cache_path"] = args.qp_cache
+        query_parser = create_query_parser(args.query_parser, **qp_kwargs)
 
     gt_files = sorted(glob.glob(str(args.gt_dir / "*.json")))
     if args.domains:
         wanted = set(args.domains)
+        gt_files = [f for f in gt_files if Path(f).stem in wanted]
+    elif args.split and args.split != "all":
+        splits = json.loads(args.splits_file.read_text(encoding="utf-8"))
+        wanted = set(splits[args.split])
         gt_files = [f for f in gt_files if Path(f).stem in wanted]
 
     if not gt_files:
@@ -80,8 +150,19 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
     totals = {k: [0, 0] for k in ks}
     per_domain: Dict[str, Dict[str, Any]] = {}
 
+    scorer_label = (
+        f"{args.scorer} ({args.model_name})"
+        if args.scorer != "bm25"
+        else "bm25"
+    )
+    if args.query_parser != "none":
+        scorer_label += f" + qp={args.query_parser}"
+        if args.use_parsed_only:
+            scorer_label += " [parsed_only]"
+        elif args.scorer == "embedding_enriched" and args.use_parsed_query:
+            scorer_label += " [emb+qp]"
     print(
-        f"Evaluating Recall@{ks} using '{args.model_name}' "
+        f"Evaluating Recall@{ks} using '{scorer_label}' "
         f"across {len(gt_files)} domain(s)..."
     )
 
@@ -91,12 +172,24 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
 
         async with create_client_and_connect(cfg, domain) as session:
             tools = [
-                {"name": t.name, "description": t.description or ""}
+                {
+                    "name": t.name,
+                    "description": t.description or "",
+                    "input_schema": (
+                        getattr(t, "inputSchema", None)
+                        or getattr(t, "input_schema", None)
+                        or {}
+                    ),
+                }
                 for t in (await session.list_tools()).tools
             ]
 
         all_tool_names = {t["name"] for t in tools}
-        shortlister.encode_tools(tools)
+        if shortlister is not None:
+            shortlister.encode_tools(tools)
+        else:
+            assert scorer is not None
+            scorer.fit(tools)
 
         # Rank with the largest K strictly smaller than len(tools) so that
         # ToolShortlister always sorts by similarity instead of returning early.
@@ -116,14 +209,29 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
                     continue
 
                 dom_total += 1
-                if rank_k is not None:
-                    shortlister.top_k = rank_k
-                    ranked_names = [
-                        t["name"]
-                        for t in shortlister.shortlist(turn["query"], tools)
-                    ]
+                if shortlister is not None:
+                    if rank_k is not None:
+                        shortlister.top_k = rank_k
+                        ranked_names = [
+                            t["name"]
+                            for t in shortlister.shortlist(turn["query"], tools)
+                        ]
+                    else:
+                        ranked_names = []
                 else:
-                    ranked_names = []
+                    assert scorer is not None
+                    parsed_q = (
+                        query_parser.parse(turn["query"])
+                        if query_parser is not None
+                        else None
+                    )
+                    scores = scorer.score(turn["query"], tools, parsed_query=parsed_q)
+                    ranked_names = [
+                        name
+                        for name, _ in sorted(
+                            scores.items(), key=lambda kv: kv[1], reverse=True
+                        )
+                    ]
 
                 for k in ks:
                     if k >= len(tools):
@@ -158,7 +266,12 @@ async def evaluate_recall(args: argparse.Namespace) -> Dict[str, Any]:
         print(f"Recall@{k:2d}: {hits}/{total} = {rate:.2%}")
 
     report = {
-        "model_name": args.model_name,
+        "scorer": args.scorer,
+        "split": args.split,
+        "model_name": args.model_name if args.scorer != "bm25" else None,
+        "query_parser": args.query_parser,
+        "use_parsed_query": args.use_parsed_query,
+        "use_parsed_only": args.use_parsed_only,
         "gt_dir": str(args.gt_dir),
         "ks": ks,
         "overall": overall,
