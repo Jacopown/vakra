@@ -44,3 +44,6 @@ parlant-data/
 # But still ignore any __pycache__ inside helpers/data
 helpers/data/**/__pycache__/
 gpt-oss-120b*
+
+#
+vakra_2nd_part.md
