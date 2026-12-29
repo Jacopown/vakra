@@ -118,6 +118,7 @@ from agents.agent_interface import (
     AgentInterface,
     LangGraphReActAgent,
 )
+from agents.custom.loop_retry import DEFAULT_MAX_LOOP_RETRIES
 from agents.custom.tool_executor import DEFAULT_MAX_VARIANTS, with_format_variants
 from agents.llm import create_llm
 from agents.mcp_tool_wrapper import MCPToolWrapper
@@ -160,6 +161,7 @@ async def run_benchmark_for_domain(
     llm,
     max_samples: Optional[int] = None,
     max_variants: int = 0,
+    max_loop_retries: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
@@ -199,7 +201,7 @@ async def run_benchmark_for_domain(
 
             # Format variants on empty results (0 = off, baseline behaviour)
             agent_tools = with_format_variants(tools, max_variants) if max_variants > 0 else tools
-            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations)
+            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries)
 
             get_data_tool = next(
                 (t for t in tools if t.name == "get_data"), None
@@ -304,6 +306,8 @@ async def run_benchmark_for_domain(
                                 f" | outcome={tc['outcome']}"
                                 f" | changed={tc['changed_args']}"
                             )
+                    if response.metadata.get("loop_retries"):
+                        tlog(f"    Loop retries: {response.metadata['loop_retries']}")
                     # Log the answer
                     answer_preview = (
                         result.answer[:200]
@@ -351,9 +355,9 @@ async def run_benchmark_for_domain(
     return results
 
 
-def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None) -> AgentInterface:
+def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None, max_loop_retries: int = 0) -> AgentInterface:
     """Return the appropriate agent for the given capability_id."""
-    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools)
+    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools, max_loop_retries=max_loop_retries)
     if max_iterations is not None:
         kwargs["max_iterations"] = max_iterations
     if capability_id == 1:
@@ -370,6 +374,7 @@ async def run_capability(
     output_dir: Optional[str] = None,
     domains: Optional[List[str]] = None,
     max_variants: int = 0,
+    max_loop_retries: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     restart: bool = False,
@@ -393,6 +398,7 @@ async def run_capability(
     tlog(f"Capability ID: {capability_id}")
     tlog(f"Mode: {cfg.mode}")
     tlog(f"Format variants: {f'on (max {max_variants})' if max_variants > 0 else 'off'}")
+    tlog(f"Loop retry: {f'on (max {max_loop_retries})' if max_loop_retries > 0 else 'off'}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -431,6 +437,7 @@ async def run_capability(
             llm=llm,
             max_samples=max_samples_per_domain,
             max_variants=max_variants,
+            max_loop_retries=max_loop_retries,
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
@@ -569,6 +576,17 @@ def main():
         help=f"Max extra calls per tool call with --format-variants (default: {DEFAULT_MAX_VARIANTS})",
     )
     parser.add_argument(
+        "--loop-retry",
+        action="store_true",
+        help="When the LLM finishes without data, send it back into the loop (default: off)",
+    )
+    parser.add_argument(
+        "--max-loop-retries",
+        type=int,
+        default=DEFAULT_MAX_LOOP_RETRIES,
+        help=f"Max times the LLM is sent back with --loop-retry (default: {DEFAULT_MAX_LOOP_RETRIES})",
+    )
+    parser.add_argument(
         "--phoenix-endpoint",
         type=str,
         default="http://localhost:6006/v1/traces",
@@ -620,6 +638,7 @@ def main():
             model=args.model,
             max_samples_per_domain=args.max_samples_per_domain,
             max_variants=args.max_variants if args.format_variants else 0,
+            max_loop_retries=args.max_loop_retries if args.loop_retry else 0,
             output_dir=args.output,
             domains=args.domain,
             top_k_tools=args.top_k_tools,

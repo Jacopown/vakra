@@ -39,6 +39,7 @@ from langchain_core.tools import StructuredTool
 from langgraph.prebuilt import create_react_agent
 
 from agents.components.tool_shortlister import ToolShortlister
+from agents.custom.loop_retry import run_until_data
 from agents.custom.tool_executor import build_tool_call_record
 from agents.llm import create_llm
 
@@ -95,6 +96,7 @@ class LangGraphReActAgent(AgentInterface):
         top_k_tools: int = 0,
         initial_data_handle: str | None = None,
         max_iterations: int | None = None,
+        max_loop_retries: int = 0,
         **kwargs,
     ):
         """
@@ -112,10 +114,13 @@ class LangGraphReActAgent(AgentInterface):
             max_iterations: Maximum number of agent loop iterations. Maps to
                             LangGraph's recursion_limit (×2 + 1). None uses
                             LangGraph defaults.
+            max_loop_retries: How many times the LLM is sent back into the loop
+                              when it finishes without data. 0 disables it.
         """
         self._llm = llm
         self._tools = tools or []
         self._max_iterations = max_iterations
+        self._max_loop_retries = max_loop_retries
 
         logger.debug(
             "Initializing LangGraphReActAgent: llm=%s, tools=%d, top_k_tools=%d, "
@@ -296,7 +301,12 @@ INITIAL DATA:
 
         # Run the agent
         logger.debug("run: invoking LangGraph agent with %d input messages", len(lc_messages))
-        result = await agent.ainvoke({"messages": lc_messages}, config=config)
+        result, loop_retries = await run_until_data(
+            lambda messages: agent.ainvoke({"messages": messages}, config=config),
+            lc_messages,
+            max_retries=self._max_loop_retries,
+            is_text_tool_call=lambda text: self._parse_json_tool_call(text) is not None,
+        )
         logger.debug("run: agent invocation complete, result message count=%d", len(result.get("messages", [])))
         # Extract results
         response_messages = []
@@ -405,7 +415,7 @@ INITIAL DATA:
             content=final_content,
             tool_calls=tool_calls,
             messages=response_messages,
-            metadata={},
+            metadata={"loop_retries": loop_retries} if loop_retries else {},
             trajectory=trajectory,
             all_tools=all_tool_names,
             shortlisted_tools=active_tool_names,
