@@ -118,6 +118,7 @@ from agents.agent_interface import (
     AgentInterface,
     LangGraphReActAgent,
 )
+from agents.custom.tool_executor import DEFAULT_MAX_VARIANTS, with_format_variants
 from agents.llm import create_llm
 from agents.mcp_tool_wrapper import MCPToolWrapper
 
@@ -158,6 +159,7 @@ async def run_benchmark_for_domain(
     capability_id: int,
     llm,
     max_samples: Optional[int] = None,
+    max_variants: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
@@ -195,7 +197,9 @@ async def run_benchmark_for_domain(
             tools = await wrapper.get_tools()
             tlog(f"  Loaded {len(tools)} tools for domain '{domain}'")
 
-            agent = _get_agent(capability_id, llm, tools, top_k_tools, max_iterations)
+            # Format variants on empty results (0 = off, baseline behaviour)
+            agent_tools = with_format_variants(tools, max_variants) if max_variants > 0 else tools
+            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations)
 
             get_data_tool = next(
                 (t for t in tools if t.name == "get_data"), None
@@ -292,6 +296,14 @@ async def run_benchmark_for_domain(
                         f" {len(result.trajectory)}"
                         f" | Time: {elapsed:.2f}s"
                     )
+                    for tc in result.tool_calls:
+                        if tc.get("variants_tried"):
+                            tlog(
+                                f"    Format variants: {tc['tool_name']}"
+                                f" | tried={tc['variants_tried']}"
+                                f" | outcome={tc['outcome']}"
+                                f" | changed={tc['changed_args']}"
+                            )
                     # Log the answer
                     answer_preview = (
                         result.answer[:200]
@@ -357,6 +369,7 @@ async def run_capability(
     max_samples_per_domain: Optional[int] = None,
     output_dir: Optional[str] = None,
     domains: Optional[List[str]] = None,
+    max_variants: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     restart: bool = False,
@@ -379,6 +392,7 @@ async def run_capability(
 
     tlog(f"Capability ID: {capability_id}")
     tlog(f"Mode: {cfg.mode}")
+    tlog(f"Format variants: {f'on (max {max_variants})' if max_variants > 0 else 'off'}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -416,6 +430,7 @@ async def run_capability(
             capability_id=capability_id,
             llm=llm,
             max_samples=max_samples_per_domain,
+            max_variants=max_variants,
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
@@ -543,6 +558,17 @@ def main():
         ),
     )
     parser.add_argument(
+        "--format-variants",
+        action="store_true",
+        help="When a tool returns no data, retry it changing the upper/lower case of the text arguments (default: off)",
+    )
+    parser.add_argument(
+        "--max-variants",
+        type=int,
+        default=DEFAULT_MAX_VARIANTS,
+        help=f"Max extra calls per tool call with --format-variants (default: {DEFAULT_MAX_VARIANTS})",
+    )
+    parser.add_argument(
         "--phoenix-endpoint",
         type=str,
         default="http://localhost:6006/v1/traces",
@@ -593,6 +619,7 @@ def main():
             provider=args.provider,
             model=args.model,
             max_samples_per_domain=args.max_samples_per_domain,
+            max_variants=args.max_variants if args.format_variants else 0,
             output_dir=args.output,
             domains=args.domain,
             top_k_tools=args.top_k_tools,

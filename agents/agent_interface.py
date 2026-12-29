@@ -39,6 +39,7 @@ from langchain_core.tools import StructuredTool
 from langgraph.prebuilt import create_react_agent
 
 from agents.components.tool_shortlister import ToolShortlister
+from agents.custom.tool_executor import build_tool_call_record
 from agents.llm import create_llm
 
 logger = logging.getLogger(__name__)
@@ -347,11 +348,12 @@ INITIAL DATA:
                     tool_call_id = getattr(msg, "tool_call_id", "")
                     tool_info = tool_call_args.get(tool_call_id, {})
                     tool_name = getattr(msg, "name", None) or tool_info.get("name", "unknown")
-                    tool_calls.append({
-                        "tool_name": tool_name,
-                        "arguments": tool_info.get("args", {}),
-                        "result": msg.content,
-                    })
+                    tool_calls.append(build_tool_call_record(
+                        tool_name,
+                        tool_info.get("args", {}),
+                        msg.content,
+                        getattr(msg, "artifact", None),
+                    ))
                     trajectory_entry["tool_name"] = tool_name
                     trajectory_entry["tool_call_id"] = tool_call_id
                     trajectory_entry["result"] = msg.content
@@ -377,14 +379,16 @@ INITIAL DATA:
 
                 if tool_name in tool_map:
                     try:
-                        tool_result = await tool_map[tool_name].ainvoke(tool_args)
-                        tool_result_str = str(tool_result)
-                        logger.debug("run: [FALLBACK] tool result: %.200s", tool_result_str)
-                        tool_calls.append({
-                            "tool_name": tool_name,
-                            "arguments": tool_args,
-                            "result": tool_result_str,
+                        # Invoked as a tool call to get a ToolMessage, which carries the artifact
+                        tool_message = await tool_map[tool_name].ainvoke({
+                            "type": "tool_call", "id": "fallback", "name": tool_name, "args": tool_args,
                         })
+                        record = build_tool_call_record(
+                            tool_name, tool_args, tool_message.content, tool_message.artifact
+                        )
+                        tool_result_str = str(record["result"])
+                        logger.debug("run: [FALLBACK] tool result: %.200s", tool_result_str)
+                        tool_calls.append(record)
                         final_content = tool_result_str
                     except Exception as e:
                         logger.warning("run: [FALLBACK] tool error for %s: %s", tool_name, e)
