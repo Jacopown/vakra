@@ -34,6 +34,13 @@ from agents.custom.scorers import (
     score_embedding,
     tokenize_text,
 )
+from agents.custom.output_formatter import (
+    DirectOutputFormatter,
+    FormattedOutput,
+    format_direct_output,
+    format_tool_result,
+    is_valid_tool_result,
+)
 
 __all__ = [
     # Member 1 — Query Parser (Nello)
@@ -68,4 +75,10 @@ __all__ = [
     "tokenize_text",
     "score_embedding",
     "score_bm25",
+    # Member 5 — Direct Output Formatter (Alessio)
+    "DirectOutputFormatter",
+    "FormattedOutput",
+    "format_direct_output",
+    "format_tool_result",
+    "is_valid_tool_result",
 ]
