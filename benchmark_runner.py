@@ -117,8 +117,13 @@ logging.getLogger("ibm_watsonx_ai").setLevel(logging.WARNING)
 from agents.agent_interface import (
     AgentInterface,
     LangGraphReActAgent,
+    Message as AgentMessage,
 )
 from agents.custom.output_formatter import DirectOutputFormatter
+from agents.custom.query_parser import (
+    create_query_parser,
+    format_parsed_query_for_prompt,
+)
 from agents.llm import create_llm
 from agents.mcp_tool_wrapper import MCPToolWrapper
 
@@ -184,6 +189,33 @@ def _apply_output_formatter(
     )
 
 
+def _build_query_parser(
+    backend: str = "off",
+    cache_path: Optional[str] = None,
+):
+    """Build Member 1 QueryParser when enabled, or None when 'off'."""
+    if backend == "off":
+        return None
+    return create_query_parser(backend, cache_path=cache_path)
+
+
+def _build_agent_input(
+    query: str,
+    parsed_query: Optional[dict],
+    use_hint: bool,
+):
+    """Return plain query, or [system hint, user query] when --qp-hint is enabled."""
+    if not use_hint or not parsed_query:
+        return query
+    hint = format_parsed_query_for_prompt(parsed_query)
+    if not hint:
+        return query
+    return [
+        AgentMessage(role="system", content=hint),
+        AgentMessage(role="user", content=query),
+    ]
+
+
 async def run_benchmark_for_domain(
     domain: str,
     items: List[BenchmarkItem],
@@ -195,6 +227,8 @@ async def run_benchmark_for_domain(
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
     output_mode: str = "off",
+    query_parser=None,
+    qp_hint: bool = False,
 ) -> List[BenchmarkResult]:
     """Run benchmark for a single domain - starts MCP server once."""
     import time
@@ -246,6 +280,17 @@ async def run_benchmark_for_domain(
                     f"\n  [{i+1}/{len(items)}]"
                     f" Query: {item.query[:80]}{query_suffix}"
                 )
+
+                parsed_query = (
+                    query_parser.parse(item.query)
+                    if query_parser is not None
+                    else None
+                )
+                if parsed_query is not None:
+                    tlog(
+                        f"    Query parser: op={parsed_query.get('operation')}"
+                        f" | params={len(parsed_query.get('params', []))}"
+                    )
 
                 # Pre-compute shortlisted tools before the agent runs so the
                 # list is captured even when the agent times out or errors.
@@ -311,8 +356,9 @@ async def run_benchmark_for_domain(
                                 timeout=AGENT_TIMEOUT_SECONDS
                             )
                     else:
+                        agent_input = _build_agent_input(item.query, parsed_query, qp_hint)
                         response = await asyncio.wait_for(
-                            agent.run(item.query),
+                            agent.run(agent_input),
                             timeout=AGENT_TIMEOUT_SECONDS
                         )                        
 
@@ -399,6 +445,9 @@ async def run_capability(
     restart: bool = False,
     temperature: float = 0.0,
     output_mode: str = "off",
+    query_parser_backend: str = "off",
+    qp_cache: Optional[str] = None,
+    qp_hint: bool = False,
 ) -> List[BenchmarkResult]:
     """Run benchmark for a given capability_id, iterating over all domain files."""
 
@@ -418,6 +467,7 @@ async def run_capability(
     tlog(f"Capability ID: {capability_id}")
     tlog(f"Mode: {cfg.mode}")
     tlog(f"Output mode: {output_mode}")
+    tlog(f"Query parser: {query_parser_backend} (hint={qp_hint})")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -441,28 +491,35 @@ async def run_capability(
             domain_list = [d for d in domain_list if d not in completed]
 
     llm = create_llm(provider=provider, model=model, temperature=temperature)
+    query_parser = _build_query_parser(query_parser_backend, qp_cache)
 
     # Process each domain, writing output incrementally
     all_results: List[BenchmarkResult] = []
-    for domain in domain_list:
-        items = items_by_domain[domain]
-        tlog(f"\nLoaded {len(items)} items for domain '{domain}'")
+    try:
+        for domain in domain_list:
+            items = items_by_domain[domain]
+            tlog(f"\nLoaded {len(items)} items for domain '{domain}'")
 
-        domain_results = await run_benchmark_for_domain(
-            domain=domain,
-            items=items,
-            cfg=cfg,
-            capability_id=capability_id,
-            llm=llm,
-            max_samples=max_samples_per_domain,
-            top_k_tools=top_k_tools,
-            max_iterations=max_iterations,
-            tlog=tlog,
-            output_mode=output_mode,
-        )
-        all_results.extend(domain_results)
-        save_results_ground_truth(domain_results, out_dir)
-        save_tools_log(domain_results, out_dir)
+            domain_results = await run_benchmark_for_domain(
+                domain=domain,
+                items=items,
+                cfg=cfg,
+                capability_id=capability_id,
+                llm=llm,
+                max_samples=max_samples_per_domain,
+                top_k_tools=top_k_tools,
+                max_iterations=max_iterations,
+                tlog=tlog,
+                output_mode=output_mode,
+                query_parser=query_parser,
+                qp_hint=qp_hint,
+            )
+            all_results.extend(domain_results)
+            save_results_ground_truth(domain_results, out_dir)
+            save_tools_log(domain_results, out_dir)
+    finally:
+        if query_parser is not None:
+            query_parser.save_cache()
 
     results = all_results
 
@@ -617,6 +674,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="off",
         help="Direct tool output mode: off (baseline), raw (JSON), or clean (text)",
     )
+    parser.add_argument(
+        "--query-parser",
+        type=str,
+        choices=["off", "rule_based", "hybrid", "llm"],
+        default="off",
+        help="Structured query parser backend (default: off)",
+    )
+    parser.add_argument(
+        "--qp-cache",
+        type=str,
+        default=None,
+        help="Optional JSON cache path for --query-parser (e.g. output/cache_qp_qwen7b_v3.json)",
+    )
+    parser.add_argument(
+        "--qp-hint",
+        action="store_true",
+        default=False,
+        help="Inject structured query parser soft hint into the LLM prompt (requires --query-parser)",
+    )
     return parser
 
 
@@ -627,6 +703,8 @@ def main():
 
     if args.split and args.domain:
         parser.error("Use either --domain or --split, not both.")
+    if args.qp_hint and args.query_parser == "off":
+        parser.error("--qp-hint requires --query-parser (rule_based, hybrid, or llm).")
     resolved_domains = load_split_domains(args.split) if args.split else args.domain
 
     mode = "parallel" if args.parallel and len(capability_ids) > 1 else "sequential"
@@ -662,6 +740,9 @@ def main():
             restart=args.restart,
             temperature=args.temperature,
             output_mode=args.output_mode,
+            query_parser_backend=args.query_parser,
+            qp_cache=args.qp_cache,
+            qp_hint=args.qp_hint,
         )
 
     def _make_list_tools_coro(tid: int):

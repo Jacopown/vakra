@@ -23,11 +23,38 @@ def test_load_split_domains():
 def test_cli_flags():
     default_args = benchmark_runner.build_arg_parser().parse_args(["--capability_id", "2"])
     assert default_args.split is None and default_args.output_mode == "off"
+    assert default_args.query_parser == "off" and default_args.qp_cache is None and not default_args.qp_hint
 
     custom_args = benchmark_runner.build_arg_parser().parse_args(
-        ["--capability_id", "2", "--split", "dev_ablation", "--output-mode", "clean"]
+        [
+            "--capability_id", "2",
+            "--split", "dev_ablation",
+            "--output-mode", "clean",
+            "--query-parser", "hybrid",
+            "--qp-cache", "output/cache_qp_qwen7b_v3.json",
+            "--qp-hint",
+        ]
     )
     assert custom_args.split == "dev_ablation" and custom_args.output_mode == "clean"
+    assert custom_args.query_parser == "hybrid" and custom_args.qp_hint
+    assert custom_args.qp_cache == "output/cache_qp_qwen7b_v3.json"
+
+
+def test_query_parser_builder_and_hint_input():
+    assert benchmark_runner._build_query_parser("off") is None
+
+    qp = benchmark_runner._build_query_parser("rule_based")
+    parsed = qp.parse("How many coaches worked in 2007?")
+    assert parsed is not None and parsed["operation"] == "count"
+
+    # Without --qp-hint, input stays a plain string (baseline behavior)
+    assert benchmark_runner._build_agent_input("How many coaches worked in 2007?", parsed, False) == "How many coaches worked in 2007?"
+
+    # With --qp-hint, input becomes [system hint, pure user query]
+    msgs = benchmark_runner._build_agent_input("How many coaches worked in 2007?", parsed, True)
+    assert isinstance(msgs, list) and len(msgs) == 2
+    assert msgs[0].role == "system" and "Requested operation: count" in msgs[0].content
+    assert msgs[1].role == "user" and msgs[1].content == "How many coaches worked in 2007?"
 
 
 def test_output_mode_off_preserves_baseline():
