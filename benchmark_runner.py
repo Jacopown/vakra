@@ -154,6 +154,11 @@ DEFAULT_MCP_CONFIG = str(
 AGENT_TIMEOUT_SECONDS = float(os.environ.get("AGENT_TIMEOUT_SECONDS", "300"))
 
 
+def load_question_list(path: str) -> Dict[str, List[str]]:
+    """Load the question ids to run, grouped by domain (see scripts/sample_questions.py)."""
+    return json.loads(Path(path).read_text(encoding="utf-8"))["questions"]
+
+
 async def run_benchmark_for_domain(
     domain: str,
     items: List[BenchmarkItem],
@@ -388,10 +393,18 @@ async def run_capability(
     max_iterations: Optional[int] = None,
     restart: bool = False,
     temperature: float = 0.0,
+    questions: Optional[Dict[str, List[str]]] = None,
 ) -> List[BenchmarkResult]:
     """Run benchmark for a given capability_id, iterating over all domain files."""
 
+    if questions is not None:
+        domains = list(questions)
     all_items, _ = load_benchmark_data(capability_id=capability_id, domains=domains)
+    if questions is not None:
+        wanted = {uuid for uuids in questions.values() for uuid in uuids}
+        all_items = [item for item in all_items if item.uuid in wanted]
+        if len(all_items) != len(wanted):
+            raise ValueError(f"Found {len(all_items)} of the {len(wanted)} questions in the list")
 
     # Group items by domain
     items_by_domain: Dict[str, List[BenchmarkItem]] = {}
@@ -538,6 +551,12 @@ def main():
         help="Model name (default: provider-specific default)"
     )
     parser.add_argument(
+        "--questions",
+        type=str,
+        default=None,
+        help="JSON file with the questions to run (default: all the questions of the domains)",
+    )
+    parser.add_argument(
         "--top-k-tools",
         type=int,
         default=128,
@@ -681,7 +700,8 @@ def main():
             top_k_tools=args.top_k_tools,
             max_iterations=args.max_iterations,
             restart=args.restart,
-            temperature=args.temperature
+            temperature=args.temperature,
+            questions=load_question_list(args.questions) if args.questions else None,
         )
 
     def _make_list_tools_coro(tid: int):
