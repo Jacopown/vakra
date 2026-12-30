@@ -118,6 +118,7 @@ from agents.agent_interface import (
     AgentInterface,
     LangGraphReActAgent,
 )
+from agents.custom.anti_loop import DEFAULT_MAX_REPLY_TOKENS
 from agents.custom.loop_retry import DEFAULT_MAX_LOOP_RETRIES
 from agents.custom.tool_executor import DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_MAX_VARIANTS, wrap_tools
 from agents.llm import create_llm
@@ -163,6 +164,7 @@ async def run_benchmark_for_domain(
     max_variants: int = 0,
     max_loop_retries: int = 0,
     max_output_chars: int = 0,
+    max_reply_tokens: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
@@ -204,7 +206,7 @@ async def run_benchmark_for_domain(
             agent_tools = tools
             if max_variants > 0 or max_output_chars > 0:
                 agent_tools = wrap_tools(tools, max_variants, max_output_chars)
-            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries)
+            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries, max_reply_tokens)
 
             get_data_tool = next(
                 (t for t in tools if t.name == "get_data"), None
@@ -311,8 +313,8 @@ async def run_benchmark_for_domain(
                             )
                         if tc.get("truncated"):
                             tlog(f"    Output cut: {tc['tool_name']} | {len(tc['result'])} chars")
-                    if response.metadata.get("loop_retries"):
-                        tlog(f"    Loop retries: {response.metadata['loop_retries']}")
+                    if response.metadata:
+                        tlog(f"    Interventions: {response.metadata}")
                     # Log the answer
                     answer_preview = (
                         result.answer[:200]
@@ -360,9 +362,9 @@ async def run_benchmark_for_domain(
     return results
 
 
-def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None, max_loop_retries: int = 0) -> AgentInterface:
+def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None, max_loop_retries: int = 0, max_reply_tokens: int = 0) -> AgentInterface:
     """Return the appropriate agent for the given capability_id."""
-    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools, max_loop_retries=max_loop_retries)
+    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools, max_loop_retries=max_loop_retries, max_reply_tokens=max_reply_tokens)
     if max_iterations is not None:
         kwargs["max_iterations"] = max_iterations
     if capability_id == 1:
@@ -381,6 +383,7 @@ async def run_capability(
     max_variants: int = 0,
     max_loop_retries: int = 0,
     max_output_chars: int = 0,
+    max_reply_tokens: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     restart: bool = False,
@@ -406,6 +409,7 @@ async def run_capability(
     tlog(f"Format variants: {f'on (max {max_variants})' if max_variants > 0 else 'off'}")
     tlog(f"Loop retry: {f'on (max {max_loop_retries})' if max_loop_retries > 0 else 'off'}")
     tlog(f"Truncate output: {f'on (max {max_output_chars} chars)' if max_output_chars > 0 else 'off'}")
+    tlog(f"Anti loop: {f'on (max {max_reply_tokens} tokens per reply)' if max_reply_tokens > 0 else 'off'}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -446,6 +450,7 @@ async def run_capability(
             max_variants=max_variants,
             max_loop_retries=max_loop_retries,
             max_output_chars=max_output_chars,
+            max_reply_tokens=max_reply_tokens,
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
@@ -606,6 +611,17 @@ def main():
         help=f"Characters kept with --truncate-output (default: {DEFAULT_MAX_OUTPUT_CHARS})",
     )
     parser.add_argument(
+        "--anti-loop",
+        action="store_true",
+        help="Limit the length of LLM replies and do not execute repeated tool calls (default: off)",
+    )
+    parser.add_argument(
+        "--max-reply-tokens",
+        type=int,
+        default=DEFAULT_MAX_REPLY_TOKENS,
+        help=f"Max tokens per LLM reply with --anti-loop (default: {DEFAULT_MAX_REPLY_TOKENS})",
+    )
+    parser.add_argument(
         "--phoenix-endpoint",
         type=str,
         default="http://localhost:6006/v1/traces",
@@ -659,6 +675,7 @@ def main():
             max_variants=args.max_variants if args.format_variants else 0,
             max_loop_retries=args.max_loop_retries if args.loop_retry else 0,
             max_output_chars=args.max_output_chars if args.truncate_output else 0,
+            max_reply_tokens=args.max_reply_tokens if args.anti_loop else 0,
             output_dir=args.output,
             domains=args.domain,
             top_k_tools=args.top_k_tools,

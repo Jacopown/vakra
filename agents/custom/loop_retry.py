@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from agents.custom.anti_loop import is_repeated_call
 from agents.custom.tool_executor import ToolExecution, classify_result
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ CASE_ALREADY_TRIED = " Changing only the upper/lower case has already been tried
 
 def has_data(message: ToolMessage) -> bool:
     """Tell whether a tool message contains data (zero and False are data)."""
+    if is_repeated_call(message):
+        return False
     if isinstance(message.artifact, ToolExecution):
         return message.artifact.outcome == "ok"
     return classify_result(message.content) == "ok"
