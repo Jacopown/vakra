@@ -1,10 +1,10 @@
 # VAKRA · Capability 2 — Fusione degli score e selezione adattiva delle API
 
-Matilde · Membro 3 · `feat/hybrid-shortlister` · v4 · Fusione e Adaptive Top-K su score ibridi
+Matilde · Membro 3 · `feat/hybrid-shortlister` · v5 · Fusione, Adaptive Top-K, token di Qwen e RRF
 
 **Domanda di ricerca.** Quante API possiamo evitare di presentare a Qwen mantenendo la copertura della Top-20? Studiamo prima il ranking a K fisso, poi il costo e l’effetto della scelta di K. Le misure iniziali riguardano il retrieval offline.
 
-Per collegare il modulo al runner consultare [S14](#s14--interfaccia-per-il-runner). Per i pesi sperimentali vedere S13. La [sezione S15](#s15--adaptive-top-k-sugli-score-ibridi) confronta K fisso e adattivo a parità di ranking.
+Per collegare il modulo al runner consultare [S14](#s14--interfaccia-per-il-runner). Per i pesi sperimentali vedere S13. La [sezione S15](#s15--adaptive-top-k-sugli-score-ibridi) confronta K fisso e adattivo a parità di ranking. S16 separa posizione e percentili, S17 misura i token, S18 confronta la fusione pesata con RRF e S19 spiega come riprodurre le prove.
 
 ## S0 — Setup e protocollo
 
@@ -237,7 +237,7 @@ Esempi su dev con il margine prima–quinta. In computer_student (39a28b2592a2-a
 | 6 domini | 222 | 55 | 0 | 112 | 55 | 4.440 |
 | Altri 26 domini | 1.324 | 327 | 2 | 668 | 327 | 26.478 |
 
-Il budget conta le descrizioni delle API incluse nelle shortlist. I token dipendono anche dalla lunghezza di ogni schema. Non sono state eseguite chiamate API o inferenze Qwen e non si misura l'accuracy end-to-end.
+Il budget conta le descrizioni delle API incluse nelle shortlist. I token dipendono anche dalla lunghezza di ogni schema. Questa prova misura solo il retrieval offline.
 
 ### Risultati a budget fisso per lotto
 
@@ -313,7 +313,7 @@ Le soglie rimangono fisse sulle 1.324 domande. Il budget effettivo varia in base
 | A5 | 1.254 | 94,71% | 17 / 5 | 18,25 | 24.168 | −8,72% | −8,38% |
 | A6 | 1.253 | 94,64% | 16 / 5 | 18,31 | 24.248 | −8,42% | −7,94% |
 
-La copertura conta le query con API gold nella shortlist. L'MRR sull'intero ranking resta invariato. La stima in caratteri misura la lunghezza degli elenchi JSON compatti con nome, descrizione e schema di input delle API. Il prompt completo, il conteggio in token e l'accuracy end-to-end con Qwen restano da misurare.
+La copertura conta le query con API gold nella shortlist. L'MRR sull'intero ranking resta invariato. La stima in caratteri misura la lunghezza degli elenchi JSON compatti con nome, descrizione e schema di input delle API. Per il conteggio dei token delle API sul ranking ibrido si veda S17. Restano da misurare prompt completi e accuracy end-to-end.
 
 **A4 rispetto ad A5.** Su 11 domande la presenza della gold cambia. A4 copre 6 query che A5 manca, A5 ne copre 5 che A4 manca. Il vantaggio di una sola query è troppo piccolo per preferire in modo definitivo la quinta posizione.
 
@@ -418,7 +418,7 @@ Sul pilota la configurazione precedente a tre segnali (α=0,95 e β=0,10) copre 
 
 Sui 26 domini la scelta per MRR (α=0,96 e β=0,06) copre 1.296 query, come la configurazione precedente, con MRR 0,7274 contro 0,7223. Rispetto a BGE arricchito recupera 21 query e ne perde 6. Rispetto a MiniLM il saldo è +54, ma include anche il cambio di retriever e l’arricchimento. Il confronto a rapporto 96/4 fisso mostra il contributo numerico del parser a parità di arricchimento, da 1.290 a 1.296 query. Per valutare BM25 a β=0,10 si passa da 1.292 a 1.295 query aggiungendo il 3,6% di BM25 al posto di altrettanto BGE.
 
-La sezione S15 riprende la configurazione scelta per MRR e ricalibra le soglie sulla distribuzione dei margini ibridi. Restano da misurare il costo in token e l’accuracy con Qwen.
+La sezione S15 riprende la configurazione scelta per MRR e ricalibra le soglie sulla distribuzione dei margini ibridi. S17 misura i token degli strumenti. Restano da verificare i consumi del server e l’accuracy con Qwen.
 
 ### Riproduzione delle due candidate
 
@@ -510,7 +510,7 @@ La copertura conta le query con la gold nella shortlist. Recuperi e perdite sono
 | A5 | 1.303 | 98,41% | **16,67** | **22.068** | 9 / 2 | **−16,22%** |
 | A6 | 1.302 | 98,34% | 19,81 | 26.228 | 7 / 1 | −0,30% |
 
-**Controllo a costo simile.** K=17 è il valore intero più vicino al K medio di A5. A5 copre 9 query nette in più con 440 descrizioni in meno. Il budget è vicino, ma differisce di circa il 2%. La colonna finale misura la lunghezza del JSON compatto di nomi, descrizioni e schemi di input. Per A4 il testo cresce leggermente anche se diminuisce il numero di API. Per il costo in token servono il tokenizer e il formato effettivo del prompt di Qwen.
+**Controllo a costo simile.** K=17 è il valore intero più vicino al K medio di A5. A5 copre 9 query nette in più con 440 descrizioni in meno. Il budget è vicino, ma differisce di circa il 2%. La colonna finale misura la lunghezza del JSON compatto di nomi, descrizioni e schemi di input. Per A4 il testo cresce leggermente anche se diminuisce il numero di API. S17 ripete il confronto con il tokenizer e il template ufficiali di Qwen.
 
 ### Quali domande cambiano con A5
 
@@ -540,3 +540,100 @@ python scripts/eval_hybrid_ablation.py --split dev --enrich-retrieval \
 Per replicare la tabella, filtrare `turns.json` escludendo da ogni serie i domini di `dev_ablation` in `configs/splits.json`. Allineare le righe per dominio, UUID e turno e confrontare il campo `hit` di ciascuna serie adattiva con `a0.96_p0.06_k20`. I campi `base_hit` e i conteggi automatici di `metrics.json` usano MiniLM come riferimento. Per il controllo K=17 usare `0 < rank <= 17` e `min(17, dimensione del catalogo)`. I conteggi dei caratteri e le sei ricalibrazioni richiedono l’analisi separata.
 
 **Prossima ablation.** Confrontare con Qwen la fusione K=20 e A5 sulle stesse domande, con modello, prompt, retry, bypass e judge fissi. Registrare accuracy, groundedness, token di input e latenza. Separare le domande per cui cambia la presenza della gold da quelle in cui la gold rimane disponibile e cambia solo il contesto.
+
+## S16 — Effetto della posizione e dei percentili
+
+**Obiettivo.** Distinguere l’effetto della posizione usata per misurare il margine da quello dei percentili che trasformano il margine in K. Nei tre esperimenti precedenti variavano entrambi.
+
+Restano fissi gli score ibridi di S15, la query arricchita, α=0,96 e β=0,06. Per ogni combinazione si calibrano le soglie sui 6 domini pilota (222 query). Si applicano poi alle 1.324 query degli altri 26 domini dev. La regola passa 30 API sotto la soglia bassa, 10 dalla soglia alta in poi e 20 nella fascia intermedia. Le 16 query con meno di 30 API conservano la dimensione della shortlist di riferimento. Le gold servono a misurare la copertura. Il riferimento ibrido a K=20 include la gold in 1.296 casi (97,89%) con 26.478 descrizioni.
+
+### Regole utilizzabili su una query alla volta
+
+Ogni cella indica **copertura / K medio**. Le tre configurazioni di S15 sono in grassetto.
+
+| Margine | P15/P60 | P30/P80 | P20/P85 |
+|---|---:|---:|---:|
+| Prima − quinta | 97,89% / 16,86 | **98,49% / 19,95** | 97,96% / 19,76 |
+| Prima − decima | **98,41% / 16,67** | 98,56% / 19,98 | 98,49% / 19,57 |
+| Prima − ventesima | 98,19% / 16,27 | 98,56% / 19,82 | **98,34% / 19,81** |
+
+Con P15/P60 il K medio scende sotto 17 in tutte e tre le righe. Fissando il margine prima–decima e passando da P15/P60 a P30/P80 si spendono 4.390 descrizioni aggiuntive per coprire altre due domande. In menu la gold al posto 27 entra passando da 20 a 30. In student_loan la gold al posto 12 entra passando da 10 a 20.
+
+A P30/P80, prima–decima e prima–ventesima raggiungono entrambe 1.305 gold. Ognuna recupera due query che sfuggono all’altra. Prima–ventesima impiega 26.238 descrizioni, 220 in meno della prima–decima e 4.170 in più di A5.
+
+### Controllo a identico numero di descrizioni
+
+Per isolare la posizione fissiamo il numero di liste di ciascuna lunghezza osservato con A5. Sulle 1.308 query ammesse, le 164 con margine più basso ricevono 30 API e le 605 con margine più alto ne ricevono 10. Le altre 539 ne ricevono 20. Si aggiungono le 16 query con catalogo piccolo. Questo controllo richiede l’intero lotto e confronta 22.068 descrizioni per ogni regola. La lunghezza degli schemi e il numero di token possono variare.
+
+| Margine | Gold su 1.324 | Copertura | Recuperate / perse rispetto alla fusione K=20 |
+|---|---:|---:|---:|
+| Prima − quinta | 1.296 | 97,89% | 2 / 2 |
+| Prima − decima | 1.303 | 98,41% | 9 / 2 |
+| Prima − ventesima | 1.300 | 98,19% | 6 / 2 |
+
+P15/P60 spiega gran parte del risparmio osservato. Fra le posizioni provate, la decima distribuisce meglio il budget di A5 su queste query. I 26 domini sono già stati usati per analisi precedenti. Le nuove combinazioni restano esplorative. L’holdout rimane escluso. Per la prossima prova con Qwen conserverei A5 e la fusione K=20, verificando accuratezza, token e latenza a parità di impostazioni.
+
+### Verifiche
+
+Con le cache locali, eseguire `python3 -B compare.py`. I ranghi coincidono con S15. Le tre regole originali riproducono ogni decisione di K. Il confronto a budget identico riproduce A5 per la decima posizione. In `results.csv` le righe gap indicano soglie fisse, le righe batch il controllo sul lotto. In `decisions.csv` sono riportati i K e i ranghi per query, con 0 per una gold assente.
+
+## S17 — Token aggiunti dagli strumenti con Qwen2.5-14B-Instruct
+
+Confrontiamo il primo prompt con e senza la lista di funzioni. Usiamo il [tokenizer e il template ufficiali di Qwen2.5-14B-Instruct](https://huggingface.co/Qwen/Qwen2.5-14B-Instruct/tree/cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8) e Transformers 5.27.1. Ogni definizione segue il formato OpenAI con nome, descrizione e parameters ricavati dal catalogo offline. Il conteggio include le istruzioni comuni che il template aggiunge in presenza dei tool. Si sottrae il conteggio dello stesso prompt senza tool. Le parti di sistema e utente sono costanti. Un controllo con testi alternativi su una domanda per dominio ha prodotto lo stesso costo incrementale.
+
+| Metodo | Copertura | Media per domanda | 95° percentile | Totale | Variazione su fusione K=20 |
+|---|---:|---:|---:|---:|---:|
+| MiniLM K=20 | 93,81% | 2.392,41 | 2.820 | 3.167.546 | +0,82% |
+| Fusione K=20 | 97,89% | 2.372,94 | 2.875 | 3.141.778 | — |
+| Fusione K=17 | 97,73% | 2.022,68 | 2.474 | 2.678.030 | −14,76% |
+| A4 · prima–quinta | 98,49% | 2.378,55 | 3.912 | 3.149.199 | +0,24% |
+| A5 · prima–decima | 98,41% | 2.000,70 | 3.713 | 2.648.929 | −15,69% |
+| A6 · prima–ventesima | 98,34% | 2.367,33 | 3.886 | 3.134.351 | −0,24% |
+
+**Effetto medio e picchi.** Con A5 si risparmiano 492.849 token complessivi rispetto alla fusione K=20 e si coprono 7 query nette in più. Rispetto a K=17 si risparmiano 29.101 token e si coprono 9 query nette in più. Tuttavia, su 164 domande A5 aumenta il costo per mostrare 30 API. Per il 95% delle query con A5 il blocco degli strumenti richiede al massimo 3.713 token, contro 2.875 a K=20. Il massimo per A5 è 4.547.
+
+Sul pilota A5 passa da 549.331 a 485.725 token (−11,58%) e da 212 a 213 gold. Le soglie sono quelle di S15. Il conteggio è esatto per la serializzazione scelta. LangChain e llama.cpp possono costruire schemi o prompt differenti. Mancano ancora i consumi osservati sul server, la cronologia ReAct, le risposte delle API e l’output generato. Il 15,69% si riferisce ai token incrementali dei tool.
+
+## S18 — Reciprocal Rank Fusion a K fisso
+
+La fusione di riferimento usa 90,24% BGE, 3,76% BM25 e 6% parser. RRF calcola per ogni API la somma di wᵢ / (c + rangoᵢ) sui segnali disponibili. I ranghi partono da 1. Gli score uguali ricevono il rango medio, importante per i pareggi del parser e di BM25. Le parità finali seguono l'ordine del catalogo. Con K=20 fisso si isola l'effetto sul ranking. La costante c regola quanto prevalgono le prime posizioni nei ranking di partenza e rimane distinta da K.
+
+Usiamo c=60 come riferimento, con due e tre segnali a pesi uguali e con i pesi della fusione. Per la sensibilità proviamo anche c=10, 30, 100 a tre segnali equiponderati. Per la RRF pesata a c=60 scegliamo i pesi solo sul pilota in due griglie. La prima riprende le 336 combinazioni α, β di S13. La seconda considera 231 terne non negative che sommano a 1 a passi di 0,05. In ciascuna griglia selezioniamo un massimo di MRR e uno di Recall@20, usando l’altra metrica per risolvere i pareggi.
+
+| Metodo | Recall@5 | Recall@20 | MRR | Gold su 1.324 | Recuperi / perdite rispetto alla fusione |
+|---|---:|---:|---:|---:|---:|
+| BGE arricchito | 85,27% | 96,75% | 0,6773 | 1.281 | 6 / 21 |
+| RRF BGE + BM25, c=60 | 83,53% | 96,68% | 0,6584 | 1.280 | 5 / 21 |
+| RRF tre segnali, c=60 | 85,12% | 97,58% | 0,6537 | 1.292 | 4 / 8 |
+| RRF tre segnali, c=30 | 86,71% | 97,66% | 0,6650 | 1.293 | 4 / 7 |
+| RRF con i pesi della fusione | 87,01% | 97,05% | 0,6982 | 1.285 | 6 / 17 |
+| RRF griglia S13, scelta per MRR | 88,44% | 97,58% | 0,6974 | 1.292 | 5 / 9 |
+| RRF griglia ampia, scelta per MRR (80/10/10) | 88,14% | 97,36% | 0,7079 | 1.289 | 5 / 12 |
+| RRF griglia ampia, scelta per Recall (50/10/40) | 82,70% | 97,66% | 0,6447 | 1.293 | 3 / 6 |
+| **Fusione pesata degli score** | **89,20%** | **97,89%** | **0,7274** | **1.296** | — |
+
+Sul pilota RRF 50/10/40 raggiunge 214/222 contro 212/222 della fusione di riferimento. Sui 26 domini il vantaggio si inverte. Le migliori RRF per Recall@20 nella tabella distano solo 3 query dalla fusione. La fusione mantiene anche un vantaggio in MRR e Recall@5, utile quando si riduce la shortlist. La differenza fra punteggi consecutivi è un'informazione che RRF scarta. Questa è una possibile spiegazione dei risultati. Le prove non dimostrano una superiorità generale della fusione pesata.
+
+**Conclusione per l’ablation.** Manteniamo la fusione pesata di S13 e confrontiamo K=20 con A5. A5 risparmia il 15,69% dei token del blocco strumenti in media, ma il suo 95° percentile è superiore di 838 token. Per il confronto con Qwen registreremo anche i picchi di contesto e l’eventuale troncamento, oltre all’accuracy e alla latenza.
+
+## S19 — Riproduzione delle prove S16–S18
+
+Lo [script di valutazione](../scripts/eval_fusion_diagnostics.py) legge il file `signals.json` prodotto in S15 sui 32 domini dev con BGE-base, query arricchita e parser a regole. La cache deve provenire dalla stessa versione degli scorer e dei cataloghi. Lo script separa i 6 domini pilota dai 26 restanti secondo `configs/splits.json`, controlla i domini e i conteggi, ricalcola i margini sul pilota e seleziona i pesi RRF sul pilota. Le percentuali aggregano le query. I ranghi partono da 1 e il valore 0 indica una gold assente.
+
+Dalla radice della repo con la venv attiva, eseguire il comando di S15 se la cache manca. Per includere S17 impostare `QWEN_TOKENIZER_DIR` sulla cartella locale con `tokenizer.json` e `tokenizer_config.json` della revisione indicata in S17. Servono `tokenizers`, `transformers` e `jinja2`. Non occorrono i pesi di Qwen. Per ripetere soltanto S16 e S18 si può omettere la riga con `--tokenizer-dir`. Usare una nuova cartella di destinazione per ogni esecuzione.
+
+```bash
+python scripts/eval_fusion_diagnostics.py \
+  --signals output/member3/hybrid_adaptive_dev/signals.json \
+  --tokenizer-dir "$QWEN_TOKENIZER_DIR" \
+  --output-dir output/member3/fusion_diagnostics
+```
+
+| File | Contenuto |
+|---|---|
+| `margins.csv` | Tagli fissi, nove combinazioni posizione–percentili e tre controlli a budget A5. Le righe `batch_gap` richiedono l’intero lotto |
+| `tokens.csv`, `token_queries.csv` | Token medi, totali, P95 e conteggi per turno. Il risparmio è relativo alla fusione K=20 |
+| `rrf_grid_pilot.csv`, `rrf_choices.json` | Due griglie e scelte congelate. I pesi seguono l’ordine BGE, BM25, parser |
+| `rrf.csv`, `rrf_queries.csv` | Metriche aggregate e ranghi per turno. Le colonne wins e losses usano la fusione pesata K=20 come riferimento |
+
+Per leggere i risultati principali filtrare `group=rest`. Le righe `pilot` riportano le misure sui sei domini di calibrazione. La verifica locale ha riprodotto i 9.276 conteggi per turno e configurazione, i risultati delle 567 prove RRF sul pilota e i ranghi RRF delle 1.546 query. La valutazione resta esplorativa, con holdout escluso.
