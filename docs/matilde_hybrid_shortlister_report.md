@@ -1,10 +1,10 @@
 # VAKRA · Capability 2 — Fusione degli score e selezione adattiva delle API
 
-Matilde · Membro 3 · `feat/hybrid-shortlister` · v3 · Fusione, Adaptive Top-K e integrazione nel runner
+Matilde · Membro 3 · `feat/hybrid-shortlister` · v4 · Fusione e Adaptive Top-K su score ibridi
 
 **Domanda di ricerca.** Quante API possiamo evitare di presentare a Qwen mantenendo la copertura della Top-20? Studiamo prima il ranking a K fisso, poi il costo e l’effetto della scelta di K. Le misure iniziali riguardano il retrieval offline.
 
-Per collegare il modulo al runner consultare [S14](#s14--interfaccia-per-il-runner). Per i pesi sperimentali vedere S13.
+Per collegare il modulo al runner consultare [S14](#s14--interfaccia-per-il-runner). Per i pesi sperimentali vedere S13. La [sezione S15](#s15--adaptive-top-k-sugli-score-ibridi) confronta K fisso e adattivo a parità di ranking.
 
 ## S0 — Setup e protocollo
 
@@ -139,7 +139,7 @@ Per il quinto candidato, `COL` identifica una squadra e non fornisce un conteggi
 
 ### S3.1 — Prova di integrazione su una domanda
 
-Abbiamo caricato temporaneamente gli [scorer v2 di Riccardo](https://github.com/Jacopown/vakra/blob/74c57d0/agents/custom/scorers.py), che restano sul suo branch. Con `BAAI/bge-base-en-v1.5` su CPU, BM25 v2 e il punteggio strutturato del parser a regole, `get_goalie_details` risulta prima su 206 API con score 0,9164. Abbiamo verificato che la shortlist di 20 elementi coincide con le prime 20 posizioni del ranking completo. La gold era già prima con MiniLM. Il test dimostra l’integrazione su un esempio, senza stimare un miglioramento o confrontare direttamente il coseno con lo score fuso.
+Abbiamo caricato temporaneamente gli [scorer v2 di Riccardo](https://github.com/Jacopown/vakra/blob/74c57d0/agents/custom/scorers.py), allora sul suo branch e ora inclusi in dev. Con `BAAI/bge-base-en-v1.5` su CPU, BM25 v2 e il punteggio strutturato del parser a regole, `get_goalie_details` risulta prima su 206 API con score 0,9164. Abbiamo verificato che la shortlist di 20 elementi coincide con le prime 20 posizioni del ranking completo. La gold era già prima con MiniLM. Il test dimostra l’integrazione su un esempio, senza stimare un miglioramento o confrontare direttamente il coseno con lo score fuso.
 
 ## S4 — HybridShortlister v1 e controlli di ablation
 
@@ -163,7 +163,7 @@ I [17 test unitari](../tests/unit/test_hybrid_shortlister.py) su dati sintetici 
 python -m unittest discover -s tests/unit -p test_hybrid_shortlister.py
 ```
 
-## S5 — Prossimi esperimenti
+## S5 — Piano degli esperimenti
 
 Il punteggio di Nello incorpora già operazione e compatibilità dei parametri. Per isolare un’eventuale penalità aggiuntiva, disattivare il segnale sovrapposto nella configurazione di controllo.
 
@@ -178,7 +178,7 @@ Prima della valutazione finale congelare configurazione e soglie. Per ogni prova
 
 ## S6 — Preparazione degli esperimenti offline
 
-Le regole sono implementate. I risultati della fusione a K fisso sono in S13. Il runner dell’agente resta invariato. In assenza di una politica adattiva il modulo usa K fisso. Con una politica attiva considera anche i cataloghi più piccoli di K.
+Le regole sono implementate. I risultati della fusione a K fisso sono in S13 e quelli con K adattivo in S15. Il runner dell’agente resta invariato. In assenza di una politica adattiva il modulo usa K fisso. Con una politica attiva considera anche i cataloghi più piccoli di K.
 
 | Opzione dello script offline | Regola |
 |---|---|
@@ -418,7 +418,7 @@ Sul pilota la configurazione precedente a tre segnali (α=0,95 e β=0,10) copre 
 
 Sui 26 domini la scelta per MRR (α=0,96 e β=0,06) copre 1.296 query, come la configurazione precedente, con MRR 0,7274 contro 0,7223. Rispetto a BGE arricchito recupera 21 query e ne perde 6. Rispetto a MiniLM il saldo è +54, ma include anche il cambio di retriever e l’arricchimento. Il confronto a rapporto 96/4 fisso mostra il contributo numerico del parser a parità di arricchimento, da 1.290 a 1.296 query. Per valutare BM25 a β=0,10 si passa da 1.292 a 1.295 query aggiungendo il 3,6% di BM25 al posto di altrettanto BGE.
 
-I risultati si riferiscono alle scelte congelate sul pilota. Mancano ancora la calibrazione dei margini per la fusione, il costo in token e la verifica con Qwen. Le soglie MiniLM di S10 non sono trasferibili automaticamente.
+La sezione S15 riprende la configurazione scelta per MRR e ricalibra le soglie sulla distribuzione dei margini ibridi. Restano da misurare il costo in token e l’accuracy con Qwen.
 
 ### Riproduzione delle due candidate
 
@@ -476,3 +476,67 @@ def select_tools(model, parser, query, tools):
 4. Registrare configurazione, disponibilità del parsing, nomi e K effettivo. shortlist restituisce gli oggetti tool originali. Per le metriche offline usare score_all e rank_and_cut. Le gold restano fuori dalla selezione.
 
 **Controlli di integrazione proposti.** Flag spento con comportamento originale, α agli estremi, arricchimento indipendente dal peso parser, fallback senza parsing, API riservate, identità tra lista registrata e lista inviata a ReAct. L’esempio mostra una configurazione sperimentale esplicita, distinta dai default del runner.
+
+## S15 — Adaptive Top-K sugli score ibridi
+
+**Risultato principale.** Sulle 1.324 query dei 26 domini dev fuori dal pilota, A5 porta la copertura dal 97,89% al 98,41% con 4.410 descrizioni di API in meno (−16,66%). A4 copre una query in più di A5 e richiede 4.340 descrizioni aggiuntive. Per ridurre il contesto scegliamo A5 come candidata per la prova con Qwen e manteniamo A4 come confronto di massima copertura fra le tre regole.
+
+### Quale effetto isoliamo
+
+Il controllo è la fusione di S13 a K=20. Si mantengono lo stesso catalogo, la query arricchita con il parser a regole, i pesi e l’ordine delle API. Con `alpha=0.96` e `parser_weight=0.06` i pesi effettivi sono 90,24% BGE-base-en-v1.5, 3,76% BM25 e 6% score del parser. Le regole intervengono dopo la fusione e prima di ReAct. Cambia soltanto la lunghezza della lista. L’MRR sul ranking completo rimane 0,7274 sui 26 domini.
+
+### Calibrazione sulle 222 query di dev_ablation
+
+Manteniamo le posizioni e i percentili scelti in S10. Per ogni domanda calcoliamo la differenza tra il primo score ibrido e quello alla posizione indicata. `AdaptiveTopK.from_percentiles` ricava le soglie da questi margini, senza consultare le gold. La scelta dei pesi di S13 ha invece usato le gold del pilota. Le soglie restano fisse nella verifica sui 26 domini.
+
+| Regola | Percentili | Soglia bassa | Soglia alta | Gold sul pilota | K medio |
+|---|---|---:|---:|---:|---:|
+| Fusione K=20 | — | — | — | 212/222 | 20,00 |
+| A4 · prima − quinta | 30/80 | 0,027382 | 0,063719 | 214/222 | 21,04 |
+| A5 · prima − decima | 15/60 | 0,035063 | 0,066931 | 213/222 | 17,57 |
+| A6 · prima − ventesima | 20/85 | 0,058218 | 0,113935 | 213/222 | 20,54 |
+
+Sotto la soglia bassa si tengono 30 API. Dalla soglia alta inclusa in poi se ne tengono 10. Negli altri casi se ne tengono 20. Con score tutti uguali o meno di 30 candidati liberi si conserva il K di riferimento entro i limiti del catalogo. Non ci sono tool riservati in questi cataloghi.
+
+### Confronto sui 26 domini dev
+
+La copertura conta le query con la gold nella shortlist. Recuperi e perdite sono confronti sulla stessa domanda rispetto alla fusione K=20. Le API totali contano le descrizioni selezionate, anche quando la stessa API compare in più domande.
+
+| Taglio | Gold su 1.324 | Copertura | K medio | API totali | Recuperate / perse | Variazione caratteri |
+|---|---:|---:|---:|---:|---:|---:|
+| Fisso 17 | 1.294 | 97,73% | 17,00 | 22.508 | 0 / 2 | −15,26% |
+| Fisso 20 | 1.296 | 97,89% | 20,00 | 26.478 | — | — |
+| A4 | **1.304** | **98,49%** | 19,95 | 26.408 | 9 / 1 | +0,26% |
+| A5 | 1.303 | 98,41% | **16,67** | **22.068** | 9 / 2 | **−16,22%** |
+| A6 | 1.302 | 98,34% | 19,81 | 26.228 | 7 / 1 | −0,30% |
+
+**Controllo a costo simile.** K=17 è il valore intero più vicino al K medio di A5. A5 copre 9 query nette in più con 440 descrizioni in meno. Il budget è vicino, ma differisce di circa il 2%. La colonna finale misura la lunghezza del JSON compatto di nomi, descrizioni e schemi di input. Per A4 il testo cresce leggermente anche se diminuisce il numero di API. Per il costo in token servono il tokenizer e il formato effettivo del prompt di Qwen.
+
+### Quali domande cambiano con A5
+
+- Su 605 domande la lista scende a 10. Si perdono le gold al posto 12 in `student_loan` e al posto 13 in `talkingdata`.
+- Su 164 domande la lista sale a 30. Si recuperano 9 delle 13 gold tra le posizioni 21 e 30. In `movie_platform` un margine di 0,03206 porta K a 30 e include la gold al posto 28.
+- Su 555 domande il taglio resta invariato. Si tengono 20 API per 553 domande e le 19 disponibili per le due rimanenti.
+
+Delle 21 domande ancora scoperte con A5, 2 hanno la gold fra i posti 11 e 20, 4 fra 21 e 30, 12 oltre il posto 30 e 3 hanno un identificativo assente dal catalogo come descritto in S1. Con il ranking attuale e un tetto di 30, cambiare le soglie può quindi recuperare al massimo altre 6 query.
+
+### Stabilità e limiti
+
+Abbiamo escluso a turno un dominio di calibrazione e ricalcolato le soglie sugli altri cinque, mantenendo fissi pesi e percentili. Sulle stesse 1.324 query il saldo rispetto a K=20 varia da +5 a +8 per A4, da +6 a +7 per A5 e da +6 a +7 per A6. Per A5 il K medio varia fra 16,26 e 16,81. Le sei prove misurano la sensibilità alla calibrazione. I domini dev sono già stati usati per analisi esplorative e l’holdout resta escluso.
+
+### Riproduzione e integrazione
+
+Riferimento `4927c51`. Confrontati i ranghi e i tagli prodotti da `eval_hybrid_ablation.evaluate` con quelli dell’analisi per le 1.546 query e le quattro configurazioni K=20, A4, A5 e A6. Tutti coincidono. Le soglie seguenti valgono per la fusione di questa sezione. Il comando usa lo script offline dalla radice della repo con la venv attiva e una directory di destinazione nuova.
+
+```bash
+python scripts/eval_hybrid_ablation.py --split dev --enrich-retrieval \
+  --alpha 0.96 --parser-weight 0.06 \
+  --margin 5 0.027382293629744536 0.0637193933464606 \
+  --margin 10 0.03506309331405999 0.06693104037619024 \
+  --margin 20 0.058218231747177995 0.11393488554067188 \
+  --output-dir output/member3/hybrid_adaptive_dev
+```
+
+Per replicare la tabella, filtrare `turns.json` escludendo da ogni serie i domini di `dev_ablation` in `configs/splits.json`. Allineare le righe per dominio, UUID e turno e confrontare il campo `hit` di ciascuna serie adattiva con `a0.96_p0.06_k20`. I campi `base_hit` e i conteggi automatici di `metrics.json` usano MiniLM come riferimento. Per il controllo K=17 usare `0 < rank <= 17` e `min(17, dimensione del catalogo)`. I conteggi dei caratteri e le sei ricalibrazioni richiedono l’analisi separata.
+
+**Prossima ablation.** Confrontare con Qwen la fusione K=20 e A5 sulle stesse domande, con modello, prompt, retry, bypass e judge fissi. Registrare accuracy, groundedness, token di input e latenza. Separare le domande per cui cambia la presenza della gold da quelle in cui la gold rimane disponibile e cambia solo il contesto.
