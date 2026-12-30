@@ -14,7 +14,7 @@ from agents.custom.tool_executor import (
     classify_result,
     execute_with_variants,
     generate_variants,
-    with_format_variants,
+    wrap_tools,
 )
 
 EMPTY = '{"names": []}'
@@ -135,7 +135,7 @@ def test_exception_in_a_variant_stops_and_keeps_the_first_result():
 
 def test_wrapped_tool_looks_the_same_to_the_llm():
     tool = make_tool(FakeApi())
-    (wrapped,) = with_format_variants([tool])
+    (wrapped,) = wrap_tools([tool], max_variants=12)
     assert (wrapped.name, wrapped.description, wrapped.args) == (tool.name, tool.description, tool.args)
 
 
@@ -164,7 +164,7 @@ def test_agent_with_module_off_is_the_baseline(message):
 
 @pytest.mark.parametrize("message", [NATIVE_CALL, TEXT_CALL], ids=["native", "text"])
 def test_agent_records_the_successful_call(message):
-    response = run_agent(with_format_variants([make_tool(FakeApi())]), message)
+    response = run_agent(wrap_tools([make_tool(FakeApi())], max_variants=12), message)
     (call,) = response.tool_calls
     assert call["arguments"] == {"city": "HAYWARD", "year": 2013}
     assert call["result"] == FOUND  # complete result, without the note
@@ -172,7 +172,26 @@ def test_agent_records_the_successful_call(message):
 
 
 def test_llm_reads_which_value_worked():
-    response = run_agent(with_format_variants([make_tool(FakeApi())]), NATIVE_CALL)
+    response = run_agent(wrap_tools([make_tool(FakeApi())], max_variants=12), NATIVE_CALL)
     (seen,) = [step["content"] for step in response.trajectory if step["type"] == "ToolMessage"]
     assert seen.startswith(FOUND)
     assert '"HAYWARD"' in seen and '"Hayward"' in seen
+
+
+def test_long_output_is_cut_only_for_the_llm():
+    long_result = json.dumps({"names": ["Bar Roma"] * 1000})
+    (tool,) = wrap_tools([make_tool(FakeApi(on_other=long_result))], max_output_chars=100)
+    response = run_agent([tool], NATIVE_CALL)
+    (seen,) = [step["content"] for step in response.trajectory if step["type"] == "ToolMessage"]
+    assert seen.startswith(long_result[:100]) and "Output cut" in seen and len(seen) < 500
+    assert response.tool_calls[0]["result"] == long_result  # complete for the final answer
+    assert response.tool_calls[0]["truncated"] is True
+
+
+def test_short_output_is_not_changed_by_the_cut():
+    api = FakeApi()
+    (tool,) = wrap_tools([make_tool(api)], max_output_chars=100)
+    response = run_agent([tool], NATIVE_CALL)
+    (seen,) = [step["content"] for step in response.trajectory if step["type"] == "ToolMessage"]
+    assert seen == EMPTY and response.tool_calls[0]["truncated"] is False
+    assert len(api.calls) == 1  # the format variants stay off

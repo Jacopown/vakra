@@ -119,7 +119,7 @@ from agents.agent_interface import (
     LangGraphReActAgent,
 )
 from agents.custom.loop_retry import DEFAULT_MAX_LOOP_RETRIES
-from agents.custom.tool_executor import DEFAULT_MAX_VARIANTS, with_format_variants
+from agents.custom.tool_executor import DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_MAX_VARIANTS, wrap_tools
 from agents.llm import create_llm
 from agents.mcp_tool_wrapper import MCPToolWrapper
 
@@ -162,6 +162,7 @@ async def run_benchmark_for_domain(
     max_samples: Optional[int] = None,
     max_variants: int = 0,
     max_loop_retries: int = 0,
+    max_output_chars: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
@@ -199,8 +200,10 @@ async def run_benchmark_for_domain(
             tools = await wrapper.get_tools()
             tlog(f"  Loaded {len(tools)} tools for domain '{domain}'")
 
-            # Format variants on empty results (0 = off, baseline behaviour)
-            agent_tools = with_format_variants(tools, max_variants) if max_variants > 0 else tools
+            # Format variants on empty results and output cut (0 = off, baseline behaviour)
+            agent_tools = tools
+            if max_variants > 0 or max_output_chars > 0:
+                agent_tools = wrap_tools(tools, max_variants, max_output_chars)
             agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries)
 
             get_data_tool = next(
@@ -306,6 +309,8 @@ async def run_benchmark_for_domain(
                                 f" | outcome={tc['outcome']}"
                                 f" | changed={tc['changed_args']}"
                             )
+                        if tc.get("truncated"):
+                            tlog(f"    Output cut: {tc['tool_name']} | {len(tc['result'])} chars")
                     if response.metadata.get("loop_retries"):
                         tlog(f"    Loop retries: {response.metadata['loop_retries']}")
                     # Log the answer
@@ -375,6 +380,7 @@ async def run_capability(
     domains: Optional[List[str]] = None,
     max_variants: int = 0,
     max_loop_retries: int = 0,
+    max_output_chars: int = 0,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     restart: bool = False,
@@ -399,6 +405,7 @@ async def run_capability(
     tlog(f"Mode: {cfg.mode}")
     tlog(f"Format variants: {f'on (max {max_variants})' if max_variants > 0 else 'off'}")
     tlog(f"Loop retry: {f'on (max {max_loop_retries})' if max_loop_retries > 0 else 'off'}")
+    tlog(f"Truncate output: {f'on (max {max_output_chars} chars)' if max_output_chars > 0 else 'off'}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -438,6 +445,7 @@ async def run_capability(
             max_samples=max_samples_per_domain,
             max_variants=max_variants,
             max_loop_retries=max_loop_retries,
+            max_output_chars=max_output_chars,
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
@@ -587,6 +595,17 @@ def main():
         help=f"Max times the LLM is sent back with --loop-retry (default: {DEFAULT_MAX_LOOP_RETRIES})",
     )
     parser.add_argument(
+        "--truncate-output",
+        action="store_true",
+        help="Give the LLM only the beginning of very long tool results (default: off)",
+    )
+    parser.add_argument(
+        "--max-output-chars",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_CHARS,
+        help=f"Characters kept with --truncate-output (default: {DEFAULT_MAX_OUTPUT_CHARS})",
+    )
+    parser.add_argument(
         "--phoenix-endpoint",
         type=str,
         default="http://localhost:6006/v1/traces",
@@ -639,6 +658,7 @@ def main():
             max_samples_per_domain=args.max_samples_per_domain,
             max_variants=args.max_variants if args.format_variants else 0,
             max_loop_retries=args.max_loop_retries if args.loop_retry else 0,
+            max_output_chars=args.max_output_chars if args.truncate_output else 0,
             output_dir=args.output,
             domains=args.domain,
             top_k_tools=args.top_k_tools,

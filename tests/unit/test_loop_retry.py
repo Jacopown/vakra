@@ -11,7 +11,7 @@ import pytest
 
 from agents.agent_interface import LangGraphReActAgent, Message
 from agents.custom.loop_retry import CASE_ALREADY_TRIED, NO_CALL_MESSAGE, NO_DATA_MESSAGE
-from agents.custom.tool_executor import with_format_variants
+from agents.custom.tool_executor import wrap_tools
 
 RESULTS = {
     "Rome": '{"names": ["Bar Roma"]}',
@@ -131,8 +131,8 @@ def test_previous_turns_do_not_count():
     assert sent_back(response)[-1] == NO_CALL_MESSAGE
 
 
-def test_works_together_with_format_variants():
-    tools = with_format_variants([TOOL])
+def test_works_together_wrap_tools():
+    tools = wrap_tools([TOOL], max_variants=12)
     recovered = run([call("ROME"), say("Bar Roma")], tools=tools)
     assert sent_back(recovered) == [] and cities(recovered) == ["Rome"]
 
