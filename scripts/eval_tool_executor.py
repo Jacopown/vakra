@@ -8,7 +8,6 @@ Usage:
     python scripts/eval_tool_executor.py \\
         --baseline output/ablation_1229/b0 \\
         --runs output/ablation_1229/all output/ablation_1229/only_anti_loop \\
-        --exclude-domain world_development_indicators \\
         --output results/tool_executor/ablation_1229
 
 Each run directory must contain, for every domain, ``<domain>.json`` and
@@ -148,6 +147,12 @@ def load_run(run_dir: Path, gt_dir: Path) -> list[Row]:
         for domain in domains
         for dialogue in domain["dialogues"]
     }
+    failed = {
+        error["uuid"]
+        for errors in evaluation["evaluation_errors"].values()
+        for error in errors
+        if error["type"] == "ground_truth_tool_call" and not error["recovered"]
+    }
     names = sorted(p.name.removesuffix("_tools.json") for p in run_dir.glob("*_tools.json"))
     expected_calls = load_expected_calls(gt_dir, names)
     log = split_log((run_dir / "run.log").read_text(encoding="utf-8"))
@@ -175,6 +180,7 @@ def load_run(run_dir: Path, gt_dir: Path) -> list[Row]:
                 "domain": domain,
                 "crashed": prediction["status"] != "success",
                 "duration_s": round(prediction["duration_s"], 1),
+                "expected_call_failed": uuid in failed,
                 "in_shortlist": expected["name"] in shortlists[uuid],
                 "exact_match": exact_match,
                 "last_result_correct": last_result_is_correct(calls, results, expected, exact_match),
@@ -234,11 +240,16 @@ def _select(runs: dict[str, list[Row]], keep: Callable[[Row], bool]) -> dict[str
     return {name: [row for row in rows if keep(row)] for name, rows in runs.items()}
 
 
-def build_summary(runs: dict[str, list[Row]], excluded: Sequence[str]) -> str:
+def build_summary(runs: dict[str, list[Row]]) -> str:
     """Write all the tables in Markdown. The first run is the baseline."""
-    views = [("all domains", runs)]
-    if excluded:
-        views.append((f"without {', '.join(excluded)}", _select(runs, lambda r: r["domain"] not in excluded)))
+    views = [("all questions", runs)]
+    # When the correct call fails during the evaluation (timeouts), the score is not reliable
+    unreliable = {r["uuid"] for rows in runs.values() for r in rows if r["expected_call_failed"]}
+    if unreliable:
+        views.append((
+            f"without the questions whose correct call failed in the evaluation of at least one run ({len(unreliable)})",
+            _select(runs, lambda r: r["uuid"] not in unreliable),
+        ))
 
     out = [
         "# Tool executor metrics\n",
@@ -257,7 +268,7 @@ def build_summary(runs: dict[str, list[Row]], excluded: Sequence[str]) -> str:
         out.append(f"## {title}\n\n{note}\n")
         for label, view in views:
             selected = _select(view, lambda r: r["in_shortlist"]) if shortlist_only else view
-            out.append(f"**{label.capitalize()}**\n\n{_metric_table(selected, metric)}")
+            out.append(f"**{label[0].upper()}{label[1:]}**\n\n{_metric_table(selected, metric)}")
 
     out.append("## 5. Stability and cost\n")
     out.append(_table(
@@ -270,7 +281,7 @@ def build_summary(runs: dict[str, list[Row]], excluded: Sequence[str]) -> str:
     errors = ("not_in_shortlist", "crashed", "never_called", "called_without_expected_data")
     out.append("## 6. Where the questions without the correct data went wrong\n")
     for label, view in views:
-        out.append(f"**{label.capitalize()}**\n")
+        out.append(f"**{label[0].upper()}{label[1:]}**\n")
         out.append(_table(
             ["Run", "API not in the shortlist", "Crash", "API never called", "API called, expected data not obtained"],
             [[name, *(sum(r["remaining_error"] == e for r in rows) for e in errors)] for name, rows in view.items()],
@@ -340,10 +351,6 @@ def main() -> None:
         "--gt-dir", type=Path, default=Path("data/train/capability_2_dashboard_apis/output"),
         help="Directory with the ground-truth JSON files (or ground_truth/ from runs.tar.gz)",
     )
-    parser.add_argument(
-        "--exclude-domain", action="append", default=[],
-        help="Show the main tables also without this domain (repeatable)",
-    )
     args = parser.parse_args()
 
     run_dirs = [args.baseline, *args.runs]
@@ -354,7 +361,7 @@ def main() -> None:
             parser.error(f"{name} does not have the same questions as the baseline")
 
     args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "summary.md").write_text(build_summary(runs, args.exclude_domain), encoding="utf-8")
+    (args.output / "summary.md").write_text(build_summary(runs), encoding="utf-8")
     write_csv(runs, args.output / "per_question.csv")
     write_archive(run_dirs, args.gt_dir, args.output / "runs.tar.gz")
     config = args.baseline.parent / "CONFIG.txt"

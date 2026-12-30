@@ -73,7 +73,7 @@ def test_log_block():
     assert logged["replies_cut"] == 0
 
 
-def _write_run(root, name, questions):
+def _write_run(root, name, questions, failed=()):
     """questions: (uuid, status, calls, results, shortlist, exact match, score)."""
     run = root / name
     run.mkdir()
@@ -88,7 +88,9 @@ def _write_run(root, name, questions):
         log += _block(uuid, *results)
     (run / "toy.json").write_text(json.dumps(predictions))
     (run / "toy_tools.json").write_text(json.dumps(tools))
-    (run / "eval_results_local.json").write_text(json.dumps({"domains": {"toy": {"dialogues": dialogues}}}))
+    errors = [{"type": "ground_truth_tool_call", "uuid": u, "recovered": r} for u, r in failed]
+    evaluation = {"domains": {"toy": {"dialogues": dialogues}}, "evaluation_errors": {"toy": errors}}
+    (run / "eval_results_local.json").write_text(json.dumps(evaluation))
     (run / "run.log").write_text(log)
     return run
 
@@ -121,9 +123,18 @@ def test_load_run_and_compare(example):
     assert [r["last_result_correct"] for r in rows] == [False, True, False]
     assert compare(rows, b0, "exact_match") == (2, 0, 0.5)
     assert compare(b0, rows, "exact_match") == (0, 2, 0.5)
-    summary = build_summary({"b0": b0, "all": rows}, [])
+    summary = build_summary({"b0": b0, "all": rows})
     assert "| all | 2/2 | 100.0% | 2 | 0 | 0.500 |" in summary  # only with the API in the shortlist
     assert "| all | 2/3 | 66.7% | 2 | 0 | 0.500 |" in summary
+
+
+def test_questions_whose_correct_call_failed_are_shown_apart(tmp_path, example):
+    gt, _, changed = example
+    questions = [(u, "success", [WRONG], ['{"n": 9}'], ["get_count"], 0, 0) for u in "abc"]
+    baseline = _write_run(tmp_path, "unstable", questions, failed=[("a", False), ("b", True)])
+    summary = build_summary({"unstable": load_run(baseline, gt), "all": load_run(changed, gt)})
+    assert "at least one run (1)" in summary  # "b" worked at the second attempt
+    assert "| all | 2/3 |" in summary and "| all | 1/2 |" in summary  # "a" is removed from both runs
 
 
 def test_missing_questions_in_the_log_are_an_error(example):
