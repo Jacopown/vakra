@@ -118,6 +118,7 @@ from agents.agent_interface import (
     AgentInterface,
     LangGraphReActAgent,
 )
+from agents.custom.output_formatter import DirectOutputFormatter
 from agents.llm import create_llm
 from agents.mcp_tool_wrapper import MCPToolWrapper
 
@@ -147,8 +148,40 @@ from environment.m3.python_tools.mcp.mcp_server import DataPeek
 DEFAULT_MCP_CONFIG = str(
     Path(__file__).parent / "benchmark" / "mcp_connection_config.yaml"
 )
+# Default Dev / Hold-out splits file path
+DEFAULT_SPLITS_FILE = Path(__file__).parent / "configs" / "splits.json"
+VALID_SPLITS = ("dev", "dev_ablation", "holdout")
 # Timeout for agent execution (seconds)
 AGENT_TIMEOUT_SECONDS = float(os.environ.get("AGENT_TIMEOUT_SECONDS", "300"))
+
+
+def load_split_domains(
+    split_name: str,
+    splits_file: Path = DEFAULT_SPLITS_FILE,
+) -> List[str]:
+    """Load the domain list for a named split from configs/splits.json."""
+    data = json.loads(Path(splits_file).read_text(encoding="utf-8"))
+    domains = data.get(split_name)
+    if not isinstance(domains, list) or not domains:
+        raise ValueError(f"Split '{split_name}' not found or empty in {splits_file}")
+    return [str(d) for d in domains]
+
+
+def _apply_output_formatter(
+    result: BenchmarkResult,
+    formatter: Optional[DirectOutputFormatter],
+    tlog: CapabilityLogger = print,  # type: ignore[assignment]
+) -> None:
+    """Replace LLM answer with direct tool output and prune failed retries."""
+    if formatter is None:
+        return
+    formatted = formatter.format(result.tool_calls, fallback_answer=result.answer)
+    result.answer = formatted.answer
+    result.tool_calls = list(formatted.selected_tool_calls)
+    tlog(
+        f"    Output formatter: mode={formatter.mode}"
+        f" | bypass={formatted.used_bypass} | reason={formatted.reason}"
+    )
 
 
 async def run_benchmark_for_domain(
@@ -161,11 +194,14 @@ async def run_benchmark_for_domain(
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
+    output_mode: str = "off",
 ) -> List[BenchmarkResult]:
     """Run benchmark for a single domain - starts MCP server once."""
     import time
     if tlog is None:
         tlog = print  # type: ignore[assignment]
+
+    formatter = None if output_mode == "off" else DirectOutputFormatter(mode=output_mode)  # type: ignore[arg-type]
 
     # Limit samples if requested
     if max_samples and max_samples < len(items):
@@ -282,6 +318,7 @@ async def run_benchmark_for_domain(
 
                     result.answer = response.content
                     result.tool_calls = response.tool_calls
+                    _apply_output_formatter(result, formatter, tlog)
                     result.trajectory = response.trajectory
                     result.status = "success"
                     elapsed = time.perf_counter() - start_time
@@ -361,6 +398,7 @@ async def run_capability(
     max_iterations: Optional[int] = None,
     restart: bool = False,
     temperature: float = 0.0,
+    output_mode: str = "off",
 ) -> List[BenchmarkResult]:
     """Run benchmark for a given capability_id, iterating over all domain files."""
 
@@ -379,6 +417,7 @@ async def run_capability(
 
     tlog(f"Capability ID: {capability_id}")
     tlog(f"Mode: {cfg.mode}")
+    tlog(f"Output mode: {output_mode}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -419,6 +458,7 @@ async def run_capability(
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
+            output_mode=output_mode,
         )
         all_results.extend(domain_results)
         save_results_ground_truth(domain_results, out_dir)
@@ -442,7 +482,7 @@ async def run_capability(
     return results
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Benchmark Runner for MCP Server"
     )
@@ -463,6 +503,13 @@ def main():
             "Domain(s) to process"
             " (can specify multiple times, default: all domains)"
         ),
+    )
+    parser.add_argument(
+        "--split",
+        type=str,
+        choices=list(VALID_SPLITS),
+        default=None,
+        help="Load domains from configs/splits.json (dev, dev_ablation, or holdout)",
     )
     parser.add_argument(
         "--list-tools",
@@ -563,9 +610,24 @@ def main():
         default=0.0,
         help="LLM temperature (default: 0.0)"
     )
+    parser.add_argument(
+        "--output-mode",
+        type=str,
+        choices=["off", "raw", "clean"],
+        default="off",
+        help="Direct tool output mode: off (baseline), raw (JSON), or clean (text)",
+    )
+    return parser
 
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
     capability_ids = args.capability_id  # list of ints now
+
+    if args.split and args.domain:
+        parser.error("Use either --domain or --split, not both.")
+    resolved_domains = load_split_domains(args.split) if args.split else args.domain
 
     mode = "parallel" if args.parallel and len(capability_ids) > 1 else "sequential"
     print("="*60)
@@ -594,11 +656,12 @@ def main():
             model=args.model,
             max_samples_per_domain=args.max_samples_per_domain,
             output_dir=args.output,
-            domains=args.domain,
+            domains=resolved_domains,
             top_k_tools=args.top_k_tools,
             max_iterations=args.max_iterations,
             restart=args.restart,
-            temperature=args.temperature
+            temperature=args.temperature,
+            output_mode=args.output_mode,
         )
 
     def _make_list_tools_coro(tid: int):
@@ -606,7 +669,7 @@ def main():
         return list_tools_for_domains(
             capability_id=tid,
             cfg=task_cfg,
-            domains=args.domain,
+            domains=resolved_domains,
         )
 
     # Handle --list-tools mode

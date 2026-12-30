@@ -100,3 +100,67 @@ class TestHybridShortlister(unittest.TestCase):
         self.assertEqual(model.score_all("q", self.tools, {}), parser.return_value)
         self.semantic.assert_not_called()
         self.lexical.assert_not_called()
+
+
+class TestAdaptive(unittest.TestCase):
+    def test_cutoffs(self):
+        scores = [0.8, 0.6, 0.4, 0.1]
+        self.assertEqual(hybrid.AdaptiveTopK("absolute", 0.4, 1).select_k(scores), 3)
+        self.assertEqual(hybrid.AdaptiveTopK("relative", 0.7, 1).select_k(scores), 2)
+        self.assertEqual(hybrid.AdaptiveTopK("drop", 0.25, 1).select_k(scores), 3)
+
+    def test_bounds_and_fallback(self):
+        rule = hybrid.AdaptiveTopK("drop", 0.3, 2, 4)
+        self.assertEqual(rule.select_k([]), 0)
+        self.assertEqual(rule.select_k([0.1]), 1)
+        self.assertEqual(rule.select_k([0.0]*6, fallback=3), 3)
+        self.assertEqual(rule.select_k([1, 0.5, 0.4, 0.3, 0.2]), 4)
+        self.assertEqual(rule.select_k([0.8, 0.2], pinned=5), 5)
+        self.assertEqual(rule.select_k([0.8, 0.2], pinned=1), 2)
+
+    def test_invalid_policy(self):
+        for args in [("bad", 1), ("drop", 0), ("relative", 1.1), ("drop", 0.2, 4, 1)]:
+            with self.assertRaises(ValueError):
+                hybrid.AdaptiveTopK(*args)
+        with self.assertRaises(ValueError):
+            hybrid.AdaptiveTopK("absolute", 0.5).select_k([0.4, 0.9])
+
+    def test_adaptive_even_below_fixed_k(self):
+        tools = [{"name": n} for n in ("weak", "strong", "query_demo")]
+        scorer = Mock(return_value={"weak": 0.1, "strong": 0.9, "query_demo": 0})
+        model = hybrid.HybridShortlister(
+            scorer, Mock(), alpha=1, adaptive=hybrid.AdaptiveTopK("absolute", 0.5, 1)
+        )
+        self.assertEqual(model.shortlist("q", tools), [tools[2], tools[1]])
+
+
+class MarginTests(unittest.TestCase):
+    def test_boundaries_and_positions(self):
+        for pos in (5, 10, 20):
+            rule = hybrid.AdaptiveTopK("margin", .125, position=pos, upper=.25)
+            for gap, expected in ((.0625, 30), (.125, 20), (.25, 10)):
+                scores = [1.] * (pos - 1) + [1. - gap] * (31 - pos)
+                self.assertEqual(rule.select_k(scores), expected)
+
+    def test_catalogs_and_pins(self):
+        rule = hybrid.AdaptiveTopK("margin", .125, upper=.25)
+        self.assertEqual(rule.select_k([1.] + [.5]*22), 20)
+        self.assertEqual(rule.select_k([1.]*40), 20)
+        self.assertEqual(rule.select_k([1.] + [.5]*35, pinned=12), 12)
+        self.assertEqual(rule.select_k([]), 0)
+
+    def test_calibration(self):
+        data = [[1.] + [1. - i/256]*29 for i in range(222)]
+        rule = hybrid.AdaptiveTopK.from_percentiles(data, 10, 25, 75)
+        self.assertEqual((rule.threshold, rule.upper), (56/256, 167/256))
+        for bad in ([], [[1.]*30]*20):
+            with self.assertRaises(ValueError):
+                hybrid.AdaptiveTopK.from_percentiles(bad, 5, 25, 75)
+
+    def test_opt_in(self):
+        tools = [{"name": str(i)} for i in range(40)]
+        scorer = Mock(return_value={str(i): 1-i/64 for i in range(40)})
+        model = hybrid.HybridShortlister(scorer, Mock(), alpha=1)
+        self.assertEqual(model.shortlist("q", tools), tools[:20])
+        model.adaptive = hybrid.AdaptiveTopK("margin", .125, upper=.25)
+        self.assertEqual(model.shortlist("q", tools), tools[:30])

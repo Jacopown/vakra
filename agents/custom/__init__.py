@@ -21,8 +21,29 @@ from agents.custom.query_parser import (
     score_tools_with_parsed_query,
     score_tools_with_parsed_query_detailed,
 )
+from agents.custom.scorers import (
+    BM25ToolScorer,
+    BaseToolScorer,
+    EnrichedEmbeddingScorer,
+    build_embedding_tool_text,
+    build_enriched_tool_text,
+    extract_tool_schema,
+    get_model_prefixes,
+    light_stem,
+    score_bm25,
+    score_embedding,
+    tokenize_text,
+)
+from agents.custom.output_formatter import (
+    DirectOutputFormatter,
+    FormattedOutput,
+    format_direct_output,
+    format_tool_result,
+    is_valid_tool_result,
+)
 
 __all__ = [
+    # Member 1 — Query Parser (Nello)
     "EmptyQueryParser",
     "HybridQueryParser",
     "INTEGRATION_MODES",
@@ -42,4 +63,22 @@ __all__ = [
     "infer_tool_operations",
     "score_tools_with_parsed_query",
     "score_tools_with_parsed_query_detailed",
+    # Member 2 — Enriched Scorers (Riccardo)
+    "BaseToolScorer",
+    "EnrichedEmbeddingScorer",
+    "BM25ToolScorer",
+    "extract_tool_schema",
+    "build_embedding_tool_text",
+    "build_enriched_tool_text",
+    "get_model_prefixes",
+    "light_stem",
+    "tokenize_text",
+    "score_embedding",
+    "score_bm25",
+    # Member 5 — Direct Output Formatter (Alessio)
+    "DirectOutputFormatter",
+    "FormattedOutput",
+    "format_direct_output",
+    "format_tool_result",
+    "is_valid_tool_result",
 ]
