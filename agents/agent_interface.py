@@ -46,6 +46,7 @@ from agents.custom.anti_loop import (
     limit_reply_length,
 )
 from agents.custom.loop_retry import run_until_data
+from agents.custom.tool_guidance import add_guidance, build_retry_advice, comparison_written
 from agents.custom.tool_executor import build_tool_call_record
 from agents.llm import create_llm
 
@@ -104,6 +105,7 @@ class LangGraphReActAgent(AgentInterface):
         max_iterations: int | None = None,
         max_loop_retries: int = 0,
         max_reply_tokens: int = 0,
+        tool_guidance: bool = False,
         **kwargs,
     ):
         """
@@ -125,12 +127,15 @@ class LangGraphReActAgent(AgentInterface):
                               when it finishes without data. 0 disables it.
             max_reply_tokens: If > 0, enable the anti loop: replies are limited to
                               this length and repeated calls are not executed.
+            tool_guidance: If True, ask the LLM to compare the best tools before
+                           its first call.
         """
         self._llm = limit_reply_length(llm, max_reply_tokens) if max_reply_tokens > 0 else llm
         self._anti_loop = max_reply_tokens > 0
         self._tools = tools or []
         self._max_iterations = max_iterations
         self._max_loop_retries = max_loop_retries
+        self._tool_guidance = tool_guidance
 
         logger.debug(
             "Initializing LangGraphReActAgent: llm=%s, tools=%d, top_k_tools=%d, "
@@ -305,6 +310,9 @@ INITIAL DATA:
                 logger.debug("run: injecting handle-system system message")
                 lc_messages = [SystemMessage(content=self._build_system_message())] + lc_messages
 
+        if self._tool_guidance:
+            lc_messages = add_guidance(lc_messages, len(active_tools))
+
         # Build invocation config
         config: RunnableConfig | None = None
         if self._max_iterations is not None:
@@ -318,6 +326,9 @@ INITIAL DATA:
             lc_messages,
             max_retries=self._max_loop_retries,
             is_text_tool_call=lambda text: self._parse_json_tool_call(text) is not None,
+            no_data_advice=lambda new_messages: (
+                build_retry_advice(new_messages, len(active_tools)) if self._tool_guidance else ""
+            ),
         )
         logger.debug("run: agent invocation complete, result message count=%d", len(result.get("messages", [])))
         # Extract results
@@ -427,6 +438,10 @@ INITIAL DATA:
         interventions = {"loop_retries": loop_retries}
         if self._anti_loop:
             interventions.update(count_interventions(result["messages"]))
+        if self._tool_guidance:
+            interventions["comparison_written"] = int(
+                comparison_written(result["messages"][len(lc_messages):])
+            )
 
         logger.debug("run: returning AgentResponse with %d tool calls", len(tool_calls))
         return AgentResponse(

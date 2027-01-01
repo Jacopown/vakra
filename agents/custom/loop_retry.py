@@ -66,10 +66,12 @@ async def run_until_data(
     messages: list[BaseMessage],
     max_retries: int = 0,
     is_text_tool_call: Callable[[str], bool] = lambda text: False,
+    no_data_advice: Callable[[Sequence[BaseMessage]], str] = lambda new_messages: "",
 ) -> tuple[dict[str, Any], int]:
     """Run the agent loop, repeating it while there is no data and retries are left.
 
     With max_retries=0 the agent is run once, as in the baseline.
+    no_data_advice(new_messages) is added to the message sent when the calls returned no data.
     A tool call written as text is left to the fallback of the agent, which runs it.
     Returns the last result and the number of retries used.
     """
@@ -84,6 +86,8 @@ async def run_until_data(
         last = new_messages[-1] if new_messages else None
         if text == NO_CALL_MESSAGE and isinstance(last, AIMessage) and is_text_tool_call(last.content):
             break
+        if text != NO_CALL_MESSAGE:
+            text += no_data_advice(new_messages)
 
         retries += 1
         logger.info("Loop retry %d/%d: %s", retries, max_retries, text)

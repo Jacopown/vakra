@@ -170,6 +170,7 @@ async def run_benchmark_for_domain(
     max_loop_retries: int = 0,
     max_output_chars: int = 0,
     max_reply_tokens: int = 0,
+    tool_guidance: bool = False,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     tlog: CapabilityLogger = None,
@@ -211,7 +212,7 @@ async def run_benchmark_for_domain(
             agent_tools = tools
             if max_variants > 0 or max_output_chars > 0:
                 agent_tools = wrap_tools(tools, max_variants, max_output_chars)
-            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries, max_reply_tokens)
+            agent = _get_agent(capability_id, llm, agent_tools, top_k_tools, max_iterations, max_loop_retries, max_reply_tokens, tool_guidance)
 
             get_data_tool = next(
                 (t for t in tools if t.name == "get_data"), None
@@ -367,9 +368,9 @@ async def run_benchmark_for_domain(
     return results
 
 
-def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None, max_loop_retries: int = 0, max_reply_tokens: int = 0) -> AgentInterface:
+def _get_agent(capability_id: int, llm, tools, top_k_tools: int = 0, max_iterations: Optional[int] = None, max_loop_retries: int = 0, max_reply_tokens: int = 0, tool_guidance: bool = False) -> AgentInterface:
     """Return the appropriate agent for the given capability_id."""
-    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools, max_loop_retries=max_loop_retries, max_reply_tokens=max_reply_tokens)
+    kwargs = dict(llm=llm, tools=tools, top_k_tools=top_k_tools, max_loop_retries=max_loop_retries, max_reply_tokens=max_reply_tokens, tool_guidance=tool_guidance)
     if max_iterations is not None:
         kwargs["max_iterations"] = max_iterations
     if capability_id == 1:
@@ -389,6 +390,7 @@ async def run_capability(
     max_loop_retries: int = 0,
     max_output_chars: int = 0,
     max_reply_tokens: int = 0,
+    tool_guidance: bool = False,
     top_k_tools: int = 0,
     max_iterations: Optional[int] = None,
     restart: bool = False,
@@ -423,6 +425,7 @@ async def run_capability(
     tlog(f"Loop retry: {f'on (max {max_loop_retries})' if max_loop_retries > 0 else 'off'}")
     tlog(f"Truncate output: {f'on (max {max_output_chars} chars)' if max_output_chars > 0 else 'off'}")
     tlog(f"Anti loop: {f'on (max {max_reply_tokens} tokens per reply)' if max_reply_tokens > 0 else 'off'}")
+    tlog(f"Tool guidance: {'on' if tool_guidance else 'off'}")
     if not cfg.command and cfg.mode == "stdio":
         tlog(f"Container name: {cfg.container_name}")
     tlog(f"Processing {len(domain_list)} domain(s): {domain_list}")
@@ -464,6 +467,7 @@ async def run_capability(
             max_loop_retries=max_loop_retries,
             max_output_chars=max_output_chars,
             max_reply_tokens=max_reply_tokens,
+            tool_guidance=tool_guidance,
             top_k_tools=top_k_tools,
             max_iterations=max_iterations,
             tlog=tlog,
@@ -641,6 +645,11 @@ def main():
         help=f"Max tokens per LLM reply with --anti-loop (default: {DEFAULT_MAX_REPLY_TOKENS})",
     )
     parser.add_argument(
+        "--tool-guidance",
+        action="store_true",
+        help="Ask the LLM to compare the best tools in writing before its first call (default: off)",
+    )
+    parser.add_argument(
         "--phoenix-endpoint",
         type=str,
         default="http://localhost:6006/v1/traces",
@@ -695,6 +704,7 @@ def main():
             max_loop_retries=args.max_loop_retries if args.loop_retry else 0,
             max_output_chars=args.max_output_chars if args.truncate_output else 0,
             max_reply_tokens=args.max_reply_tokens if args.anti_loop else 0,
+            tool_guidance=args.tool_guidance,
             output_dir=args.output,
             domains=args.domain,
             top_k_tools=args.top_k_tools,
