@@ -39,7 +39,7 @@ from agents.custom.anti_loop import REPEATED_CALL_MESSAGE
 from agents.custom.output_formatter import is_valid_tool_result
 
 EVAL_FILE = "eval_results_local.json"
-INTERVENTIONS = ("loop_retries", "replies_cut", "calls_removed", "calls_repeated")
+INTERVENTIONS = ("loop_retries", "replies_cut", "calls_removed", "calls_repeated", "comparison_written")
 
 Row = dict[str, Any]
 
@@ -288,7 +288,7 @@ def build_summary(runs: dict[str, list[Row]]) -> str:
         ))
 
     used = ("variants_used", "variants_recovered", "loop_retries", "outputs_cut",
-            "replies_cut", "calls_removed", "calls_repeated")
+            "replies_cut", "calls_removed", "calls_repeated", "comparison_written")
     out.append("## 7. Questions in which each module acted\n")
     out.append(_table(
         ["Run", *(name.replace("_", " ") for name in used)],

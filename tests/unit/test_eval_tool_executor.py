@@ -64,12 +64,13 @@ def test_log_block():
         "[10:00:01.000]     Format variants: get_count | tried=2 | outcome=ok | changed={'a': 'B'}\n"
         "[10:00:01.000]     Format variants: get_count | tried=3 | outcome=empty | changed={}\n"
         "[10:00:01.000]     Output cut: get_count | 9000 chars\n"
-        "[10:00:01.000]     Interventions: {'loop_retries': 1, 'calls_repeated': 1}\n"
+        "[10:00:01.000]     Interventions: {'loop_retries': 1, 'calls_repeated': 1, 'comparison_written': 1}\n"
     )
     logged = read_log_block(_block("q", '{\n  "n": 5\n}', REPEATED_CALL_MESSAGE, extra=extra))
     assert logged["results"] == ['{\n  "n": 5\n}']  # repeated calls were not executed
     assert (logged["variants_used"], logged["variants_recovered"]) == (2, 1)
     assert (logged["outputs_cut"], logged["loop_retries"], logged["calls_repeated"]) == (1, 1, 1)
+    assert logged["comparison_written"] == 1
     assert logged["replies_cut"] == 0
 
 
