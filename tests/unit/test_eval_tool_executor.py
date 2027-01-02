@@ -6,6 +6,7 @@ import tarfile
 import pytest
 
 from agents.custom.anti_loop import REPEATED_CALL_MESSAGE
+from agents.custom.loop_retry import NO_CALL_MESSAGE
 from scripts.eval_tool_executor import (
     build_summary,
     compare,
@@ -71,7 +72,13 @@ def test_log_block():
     assert (logged["variants_used"], logged["variants_recovered"]) == (2, 1)
     assert (logged["outputs_cut"], logged["loop_retries"], logged["calls_repeated"]) == (1, 1, 1)
     assert logged["comparison_written"] == 1
+    assert logged["no_call_retries"] == 0
     assert logged["replies_cut"] == 0
+
+
+def test_retries_without_calls_are_counted():
+    extra = f"[10:00:01.000] \n    [USER]\n      {NO_CALL_MESSAGE}\n"
+    assert read_log_block(_block("q", "5", extra=extra))["no_call_retries"] == 1
 
 
 def _write_run(root, name, questions, failed=()):

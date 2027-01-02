@@ -99,10 +99,10 @@ All the questions, as scored by the evaluator.
 
 ## 7. Questions in which each module acted
 
-| Run | variants used | variants recovered | loop retries | outputs cut | replies cut | calls removed | calls repeated | comparison written |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| all | 51 | 7 | 54 | 18 | 16 | 11 | 15 | 0 |
-| guidance | 40 | 7 | 181 | 18 | 17 | 10 | 19 | 319 |
+| Run | variants used | variants recovered | loop retries | no call retries | outputs cut | replies cut | calls removed | calls repeated | comparison written |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| all | 51 | 7 | 54 | 22 | 18 | 16 | 11 | 15 | 0 |
+| guidance | 40 | 7 | 181 | 160 | 18 | 17 | 10 | 19 | 319 |
 
 ## 8. ExactMatch per domain, when the correct API is in the shortlist
 

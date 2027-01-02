@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from agents.custom.anti_loop import REPEATED_CALL_MESSAGE
+from agents.custom.loop_retry import NO_CALL_MESSAGE
 from agents.custom.output_formatter import is_valid_tool_result
 
 EVAL_FILE = "eval_results_local.json"
@@ -85,6 +86,7 @@ def read_log_block(block: str) -> dict[str, Any]:
         "variants_used": len(variants),
         "variants_recovered": sum(changed.strip() != "{}" for changed in variants),
         "outputs_cut": len(re.findall(r"Output cut: ", block)),
+        "no_call_retries": block.count(NO_CALL_MESSAGE),  # loop retries because no tool was called
         **dict.fromkeys(INTERVENTIONS, 0),
         **(ast.literal_eval(interventions.group(1)) if interventions else {}),
     }
@@ -287,7 +289,7 @@ def build_summary(runs: dict[str, list[Row]]) -> str:
             [[name, *(sum(r["remaining_error"] == e for r in rows) for e in errors)] for name, rows in view.items()],
         ))
 
-    used = ("variants_used", "variants_recovered", "loop_retries", "outputs_cut",
+    used = ("variants_used", "variants_recovered", "loop_retries", "no_call_retries", "outputs_cut",
             "replies_cut", "calls_removed", "calls_repeated", "comparison_written")
     out.append("## 7. Questions in which each module acted\n")
     out.append(_table(
