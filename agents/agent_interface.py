@@ -39,6 +39,15 @@ from langchain_core.tools import StructuredTool
 from langgraph.prebuilt import create_react_agent
 
 from agents.components.tool_shortlister import ToolShortlister
+from agents.custom.anti_loop import (
+    check_reply,
+    count_interventions,
+    is_repeated_call,
+    limit_reply_length,
+)
+from agents.custom.loop_retry import run_until_data
+from agents.custom.tool_guidance import add_guidance, build_retry_advice, comparison_written
+from agents.custom.tool_executor import build_tool_call_record
 from agents.llm import create_llm
 
 logger = logging.getLogger(__name__)
@@ -94,6 +103,9 @@ class LangGraphReActAgent(AgentInterface):
         top_k_tools: int = 0,
         initial_data_handle: str | None = None,
         max_iterations: int | None = None,
+        max_loop_retries: int = 0,
+        max_reply_tokens: int = 0,
+        tool_guidance: bool = False,
         **kwargs,
     ):
         """
@@ -111,10 +123,19 @@ class LangGraphReActAgent(AgentInterface):
             max_iterations: Maximum number of agent loop iterations. Maps to
                             LangGraph's recursion_limit (×2 + 1). None uses
                             LangGraph defaults.
+            max_loop_retries: How many times the LLM is sent back into the loop
+                              when it finishes without data. 0 disables it.
+            max_reply_tokens: If > 0, enable the anti loop: replies are limited to
+                              this length and repeated calls are not executed.
+            tool_guidance: If True, ask the LLM to compare the best tools before
+                           its first call.
         """
-        self._llm = llm
+        self._llm = limit_reply_length(llm, max_reply_tokens) if max_reply_tokens > 0 else llm
+        self._anti_loop = max_reply_tokens > 0
         self._tools = tools or []
         self._max_iterations = max_iterations
+        self._max_loop_retries = max_loop_retries
+        self._tool_guidance = tool_guidance
 
         logger.debug(
             "Initializing LangGraphReActAgent: llm=%s, tools=%d, top_k_tools=%d, "
@@ -152,6 +173,8 @@ class LangGraphReActAgent(AgentInterface):
         """Build a LangGraph ReAct agent for the given tool list."""
         tool_names = [t.name for t in tools]
         logger.debug("_build_agent: building agent with %d tools: %s", len(tools), tool_names)
+        if self._anti_loop:
+            return create_react_agent(self._llm, tools, post_model_hook=check_reply)
         return create_react_agent(self._llm, tools)
 
     def _build_system_message(self) -> str:
@@ -287,6 +310,9 @@ INITIAL DATA:
                 logger.debug("run: injecting handle-system system message")
                 lc_messages = [SystemMessage(content=self._build_system_message())] + lc_messages
 
+        if self._tool_guidance:
+            lc_messages = add_guidance(lc_messages, len(active_tools))
+
         # Build invocation config
         config: RunnableConfig | None = None
         if self._max_iterations is not None:
@@ -295,7 +321,15 @@ INITIAL DATA:
 
         # Run the agent
         logger.debug("run: invoking LangGraph agent with %d input messages", len(lc_messages))
-        result = await agent.ainvoke({"messages": lc_messages}, config=config)
+        result, loop_retries = await run_until_data(
+            lambda messages: agent.ainvoke({"messages": messages}, config=config),
+            lc_messages,
+            max_retries=self._max_loop_retries,
+            is_text_tool_call=lambda text: self._parse_json_tool_call(text) is not None,
+            no_data_advice=lambda new_messages: (
+                build_retry_advice(new_messages, len(active_tools)) if self._tool_guidance else ""
+            ),
+        )
         logger.debug("run: agent invocation complete, result message count=%d", len(result.get("messages", [])))
         # Extract results
         response_messages = []
@@ -347,11 +381,13 @@ INITIAL DATA:
                     tool_call_id = getattr(msg, "tool_call_id", "")
                     tool_info = tool_call_args.get(tool_call_id, {})
                     tool_name = getattr(msg, "name", None) or tool_info.get("name", "unknown")
-                    tool_calls.append({
-                        "tool_name": tool_name,
-                        "arguments": tool_info.get("args", {}),
-                        "result": msg.content,
-                    })
+                    if not is_repeated_call(msg):  # not executed, so there is nothing to record
+                        tool_calls.append(build_tool_call_record(
+                            tool_name,
+                            tool_info.get("args", {}),
+                            msg.content,
+                            getattr(msg, "artifact", None),
+                        ))
                     trajectory_entry["tool_name"] = tool_name
                     trajectory_entry["tool_call_id"] = tool_call_id
                     trajectory_entry["result"] = msg.content
@@ -377,14 +413,16 @@ INITIAL DATA:
 
                 if tool_name in tool_map:
                     try:
-                        tool_result = await tool_map[tool_name].ainvoke(tool_args)
-                        tool_result_str = str(tool_result)
-                        logger.debug("run: [FALLBACK] tool result: %.200s", tool_result_str)
-                        tool_calls.append({
-                            "tool_name": tool_name,
-                            "arguments": tool_args,
-                            "result": tool_result_str,
+                        # Invoked as a tool call to get a ToolMessage, which carries the artifact
+                        tool_message = await tool_map[tool_name].ainvoke({
+                            "type": "tool_call", "id": "fallback", "name": tool_name, "args": tool_args,
                         })
+                        record = build_tool_call_record(
+                            tool_name, tool_args, tool_message.content, tool_message.artifact
+                        )
+                        tool_result_str = str(record["result"])
+                        logger.debug("run: [FALLBACK] tool result: %.200s", tool_result_str)
+                        tool_calls.append(record)
                         final_content = tool_result_str
                     except Exception as e:
                         logger.warning("run: [FALLBACK] tool error for %s: %s", tool_name, e)
@@ -396,12 +434,21 @@ INITIAL DATA:
                 else:
                     logger.warning("run: [FALLBACK] tool '%s' not found in available tools", tool_name)
 
+        # What the optional modules did (empty in the baseline)
+        interventions = {"loop_retries": loop_retries}
+        if self._anti_loop:
+            interventions.update(count_interventions(result["messages"]))
+        if self._tool_guidance:
+            interventions["comparison_written"] = int(
+                comparison_written(result["messages"][len(lc_messages):])
+            )
+
         logger.debug("run: returning AgentResponse with %d tool calls", len(tool_calls))
         return AgentResponse(
             content=final_content,
             tool_calls=tool_calls,
             messages=response_messages,
-            metadata={},
+            metadata={name: count for name, count in interventions.items() if count},
             trajectory=trajectory,
             all_tools=all_tool_names,
             shortlisted_tools=active_tool_names,

@@ -51,6 +51,8 @@ langchain-ollama>=0.2.0
 # ----------------------------------------------------------------------------
 # Required for --top-k-tools to reduce tool count for providers with limits
 sentence-transformers>=2.0.0
+# BM25 scores, used by agents/custom/scorers.py
+rank-bm25>=0.2.2
 
 # ----------------------------------------------------------------------------
 # Optional: Development and Testing Dependencies

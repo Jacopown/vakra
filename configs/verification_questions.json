@@ -1,0 +1,253 @@
+{
+  "description": "200 random questions from the dev domains outside dev_ablation (seed 42).",
+  "questions": {
+    "address": [
+      "d80c9bf910f1-0169afb91576",
+      "d80c9bf910f1-03174b8a397f",
+      "d80c9bf910f1-230546172545",
+      "d80c9bf910f1-4a65b6b595dd",
+      "d80c9bf910f1-73db53e78dbb",
+      "d80c9bf910f1-dfc49185aed2"
+    ],
+    "app_store": [
+      "08a8a30623c3-5a813f642e8f",
+      "08a8a30623c3-7398221ad923",
+      "08a8a30623c3-947f2fc87661"
+    ],
+    "authors": [
+      "840942187214-1545f20354f3",
+      "840942187214-2e3473606dde",
+      "840942187214-3a0332d328b0",
+      "840942187214-59d1a86f00ea",
+      "840942187214-5f7102820f57",
+      "840942187214-a6f6ca6959c8",
+      "840942187214-bc5ea9bb76c7",
+      "840942187214-ccae625e21d2",
+      "840942187214-fd46652a181d"
+    ],
+    "bike_share_1": [
+      "10050cfaf017-03748cd59853",
+      "10050cfaf017-060ac563ecc7",
+      "10050cfaf017-1a8f9c58cda4",
+      "10050cfaf017-22bc15bcce59",
+      "10050cfaf017-35fa587eaad4",
+      "10050cfaf017-5ea0c07f60d9",
+      "10050cfaf017-7bf6d7d1411a",
+      "10050cfaf017-c29c36a9f5c1",
+      "10050cfaf017-dd2de9b5d10f"
+    ],
+    "book_publishing_company": [
+      "5661cd917583-5b40fdea2c71",
+      "5661cd917583-825d1242f5bb",
+      "5661cd917583-d111318ac78a"
+    ],
+    "cars": [
+      "1f58b1e965af-07f392aecd0f",
+      "1f58b1e965af-3059f88e77f3",
+      "1f58b1e965af-70e1b2b57783",
+      "1f58b1e965af-8c2033bc17d3",
+      "1f58b1e965af-b22d42a7d578",
+      "1f58b1e965af-b357a1700f89",
+      "1f58b1e965af-f326c1fe92a4"
+    ],
+    "citeseer": [
+      "4ee813c5e32d-5aeb4edd7c2e"
+    ],
+    "codebase_comments": [
+      "1960f609e439-0a433b5f06a6",
+      "1960f609e439-20469021b352",
+      "1960f609e439-2ae1bd84244f",
+      "1960f609e439-6131f6f5f0e8",
+      "1960f609e439-6daca7732195",
+      "1960f609e439-781c54e17cc8",
+      "1960f609e439-871d92400d16",
+      "1960f609e439-91eb3ee93185",
+      "1960f609e439-aee3328f3d7e",
+      "1960f609e439-c8bdb6e4c86b",
+      "1960f609e439-eb1c1ace8aec"
+    ],
+    "cookbook": [
+      "ec134bf7bda5-336ad76f6bf8",
+      "ec134bf7bda5-3d1978878783",
+      "ec134bf7bda5-5ec39edd3fd9",
+      "ec134bf7bda5-681c96c75627",
+      "ec134bf7bda5-7136c2dc13c1",
+      "ec134bf7bda5-7b96d79bf163",
+      "ec134bf7bda5-9c85b8beb0bd",
+      "ec134bf7bda5-c89379e208b8",
+      "ec134bf7bda5-dbbd2c20fc8f"
+    ],
+    "genes": [
+      "912d5f84749d-a9164b9fdbb7"
+    ],
+    "ice_hockey_draft": [
+      "d0d7be63ebc2-624bbbd69757",
+      "d0d7be63ebc2-9b6a8494290b"
+    ],
+    "image_and_language": [
+      "3608e5ae1d0e-09b959953793",
+      "3608e5ae1d0e-0feadee3a7c6",
+      "3608e5ae1d0e-3e367bec803a",
+      "3608e5ae1d0e-4a19d260e620",
+      "3608e5ae1d0e-54fb2e393600",
+      "3608e5ae1d0e-842ac40d3330",
+      "3608e5ae1d0e-ac33c996e219",
+      "3608e5ae1d0e-b0766292bafc",
+      "3608e5ae1d0e-b79455b495b2",
+      "3608e5ae1d0e-de35d90e3c64",
+      "3608e5ae1d0e-f373a13b5b12"
+    ],
+    "law_episode": [
+      "e71440999ce8-04bb21be590b",
+      "e71440999ce8-18c4abfc9c34",
+      "e71440999ce8-2f5655148f28",
+      "e71440999ce8-3d9b0dfed23b",
+      "e71440999ce8-8c0ca5069c4d",
+      "e71440999ce8-8d4c45c4568a",
+      "e71440999ce8-acf6d65f5e93",
+      "e71440999ce8-ae80a8bfb200",
+      "e71440999ce8-b10b5044f1d6",
+      "e71440999ce8-b2bf60e222b4",
+      "e71440999ce8-ee2302ba24ab"
+    ],
+    "menu": [
+      "398991009da1-0644bf30aaef",
+      "398991009da1-0e175865d8cd",
+      "398991009da1-1ffc6281c776",
+      "398991009da1-3a3c814062a7",
+      "398991009da1-59657850e4c1",
+      "398991009da1-772308c5ff9a",
+      "398991009da1-7d0549e02ffb",
+      "398991009da1-84d57aee5073",
+      "398991009da1-cd0e73003a56",
+      "398991009da1-fdd4aaad7e37"
+    ],
+    "mondial_geo": [
+      "55b7e50368aa-0517539cb211",
+      "55b7e50368aa-2f128141f20f",
+      "55b7e50368aa-4175f40e7a72",
+      "55b7e50368aa-4eb09db1f270",
+      "55b7e50368aa-5a59d6a10902",
+      "55b7e50368aa-5f1dd889f631",
+      "55b7e50368aa-7dd1ebb9f455",
+      "55b7e50368aa-8188434864da",
+      "55b7e50368aa-8624b1de0876",
+      "55b7e50368aa-8e4eb43e0d4a",
+      "55b7e50368aa-b6e80d9c7658",
+      "55b7e50368aa-b6f2997d461e",
+      "55b7e50368aa-c54cb9267365"
+    ],
+    "movie_platform": [
+      "31d9743578dc-272882470bc4",
+      "31d9743578dc-2d2d3085fda5",
+      "31d9743578dc-2d489a33f65c",
+      "31d9743578dc-36b42d5e778f",
+      "31d9743578dc-40634506583b",
+      "31d9743578dc-414fc7a5d47c",
+      "31d9743578dc-48817a220ba0",
+      "31d9743578dc-529f4cf9c746",
+      "31d9743578dc-6183604b01d1",
+      "31d9743578dc-6a6f5db092d3",
+      "31d9743578dc-87e9cc3eaa31",
+      "31d9743578dc-94f753da071e",
+      "31d9743578dc-9af5b6ab649d",
+      "31d9743578dc-a172c3c2e5ac",
+      "31d9743578dc-a1b4aafb3bbe",
+      "31d9743578dc-a3486a3bb593",
+      "31d9743578dc-b5ccbd627240",
+      "31d9743578dc-bd99463a1b69",
+      "31d9743578dc-dad788368187",
+      "31d9743578dc-f956dcb25a20",
+      "31d9743578dc-fb535e04f042"
+    ],
+    "olympics": [
+      "5caddc4c49de-902abb70a03f",
+      "5caddc4c49de-b2a6d81ed6ba",
+      "5caddc4c49de-b444be751ada",
+      "5caddc4c49de-cdfaf383daaf",
+      "5caddc4c49de-e9fc63e6dca1"
+    ],
+    "professional_basketball": [
+      "d14bbb0be92d-236360fff81f",
+      "d14bbb0be92d-2920b4f3f166",
+      "d14bbb0be92d-30d4eaff9165",
+      "d14bbb0be92d-62857ee790a6",
+      "d14bbb0be92d-7fbcfb306781",
+      "d14bbb0be92d-860b6e08fa74",
+      "d14bbb0be92d-af334beb6378",
+      "d14bbb0be92d-d97f8211d155",
+      "d14bbb0be92d-f086a158f583",
+      "d14bbb0be92d-f7e9be0fcbeb"
+    ],
+    "restaurant": [
+      "ee275d64dafc-9f383ead2ff4",
+      "ee275d64dafc-9f52869dbfa3"
+    ],
+    "sales_in_weather": [
+      "4bbb5c2b3439-244341597c01",
+      "4bbb5c2b3439-4dc302b80919",
+      "4bbb5c2b3439-bd115d6718ea",
+      "4bbb5c2b3439-c742ad930514",
+      "4bbb5c2b3439-f681a6d9a737",
+      "4bbb5c2b3439-ff484250325a"
+    ],
+    "student_loan": [
+      "bc9218680ed5-0fbf6d76cd6b",
+      "bc9218680ed5-225d7b03185b",
+      "bc9218680ed5-2a35e3abad2c",
+      "bc9218680ed5-4d827edf83ff",
+      "bc9218680ed5-70b1ff6b6973",
+      "bc9218680ed5-7fa188d4f0a6",
+      "bc9218680ed5-7fb664f804af",
+      "bc9218680ed5-85a89940c165",
+      "bc9218680ed5-8b44df351fc3",
+      "bc9218680ed5-9cbab60d676b",
+      "bc9218680ed5-b0cdd95ba3c6",
+      "bc9218680ed5-c3fb62aacbc4",
+      "bc9218680ed5-c87ced81b29b",
+      "bc9218680ed5-d9296dba6dfc",
+      "bc9218680ed5-dd92c3e7fb25"
+    ],
+    "talkingdata": [
+      "35a1befb81d1-1dea87cb980a",
+      "35a1befb81d1-267ca3e5e875",
+      "35a1befb81d1-4d79deec9d52",
+      "35a1befb81d1-77ac1968357b",
+      "35a1befb81d1-79c5bb867512",
+      "35a1befb81d1-7e140997087b",
+      "35a1befb81d1-80dc6a3a9f29",
+      "35a1befb81d1-9319084fde26",
+      "35a1befb81d1-979fb5d8bf1e",
+      "35a1befb81d1-9ea27511fa5c",
+      "35a1befb81d1-b74b224df2ac",
+      "35a1befb81d1-d653823f6dd8",
+      "35a1befb81d1-d6fa29890b78",
+      "35a1befb81d1-e0323fd32cdc",
+      "35a1befb81d1-e5eb96e8f6ef",
+      "35a1befb81d1-f55b9fcfc2a7"
+    ],
+    "university": [
+      "adba6c0ec8a8-1b8764433cf9",
+      "adba6c0ec8a8-1c3e9c8b69dc",
+      "adba6c0ec8a8-2ada8bb01560",
+      "adba6c0ec8a8-6ca619add88d",
+      "adba6c0ec8a8-8087c1c12a8d",
+      "adba6c0ec8a8-96e3bb6f96f5",
+      "adba6c0ec8a8-d0616a02020e",
+      "adba6c0ec8a8-fecd9cb66dc1",
+      "adba6c0ec8a8-ff33ee68b730"
+    ],
+    "world": [
+      "486ea46224d1-13966cb71fd6",
+      "486ea46224d1-43cbb4338aa0",
+      "486ea46224d1-4e4464efb2c4",
+      "486ea46224d1-52e2309e7d35",
+      "486ea46224d1-55dad38eb5e5",
+      "486ea46224d1-64b231b3c764",
+      "486ea46224d1-6c607d12dd94",
+      "486ea46224d1-920a912338fc",
+      "486ea46224d1-bca6fd26a26e",
+      "486ea46224d1-f326caa30c39"
+    ]
+  }
+}

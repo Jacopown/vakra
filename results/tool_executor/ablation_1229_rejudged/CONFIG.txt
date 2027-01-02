@@ -1,0 +1,7 @@
+commit 1e28d5551eb54aa1415595ffa72765dca387a41c + uncommitted.diff + untracked: agents/custom/anti_loop.py tests/unit/test_anti_loop.py 
+2026-12-29T21:58:01+01:00
+version: 1.2.0-dev (build 1, commit 7b923e6)
+built with GNU 11.4.0 for Linux x86_64
+Qwen/Qwen2.5-14B-Instruct-GGUF:Q4_K_M -ngl 99 -c 16384 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --no-cache-prompt --cache-ram 0; temperature 0, top_k_tools 20, local judge k=1
+the code is identical to commit 4aac93e
+answers of the original run; questions with API calls expired while judging were judged again in every run (API server restarted before each attempt, at most 3 attempts, last verdict kept)

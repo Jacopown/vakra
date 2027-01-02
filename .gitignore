@@ -2,6 +2,7 @@
 # apis/m3/rest/db/
 *.sqlite*
 *.csv
+!results/**/*.csv
 
 # Python
 *.pyc

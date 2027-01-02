@@ -1,0 +1,8 @@
+commit 10efc2c3c810171da09717553df593ca1bc96a83
+2027-01-01T10:22:51+01:00
+version: 1.2.0-dev (build 1, commit 7b923e6)
+built with GNU 11.4.0 for Linux x86_64
+Qwen/Qwen2.5-14B-Instruct-GGUF:Q4_K_M -ngl 99 -c 16384 -np 1 -fa on -ctk q8_0 -ctv q8_0 --jinja --no-cache-prompt --cache-ram 0; temperature 0, top_k_tools 20, local judge k=1
+questions: the 222 of dev_ablation
+runs: all (--format-variants --loop-retry --truncate-output --anti-loop), guidance (all + --tool-guidance)
+one question at a time; API container restarted before every question and before judging it, limited to 8 GB of RAM (no swap)
